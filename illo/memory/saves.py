@@ -38,9 +38,7 @@ async def limit(conn, person):
         raise Refusal("Memory needs a known active person.")
     count = await one(conn, """SELECT count(*) AS n FROM memory_changes
         WHERE person_id=%s AND created_at > now() - interval '1 hour'""", (person["id"],))
-    pending = await one(conn, """SELECT count(*) AS n FROM note_proposals
-        WHERE owner_person_id=%s AND created_at > now() - interval '1 hour'""", (person["id"],))
-    if count["n"] + pending["n"] >= 20:
+    if count["n"] >= 20:
         raise Refusal("You reached 20 memory saves in one hour. Try again later.")
 
 
@@ -119,26 +117,56 @@ async def persist(ctx, conn, kind, target, text, message):
         path = files.replace(ctx.workspace.root, folder, name, text)
     except (WorkspaceError, ValueError) as exc:
         raise Refusal(str(exc)) from None
+    stored = await gitstore.store(ctx, conn, path, target, commit=True, message=message)
     ctx.workspace = load_workspace(ctx.workspace.root)
     if kind == "note":
         await notes.sync(ctx, conn)
-    return await gitstore.store(ctx, conn, path, target, commit=True, message=message)
+    return stored
 
 
 async def note_draft(ctx, args):
+    from illo.memory import buttons
+
     person = await actor(ctx)
+    if not person:
+        raise Refusal("Memory needs a known active person's untainted request.")
     await limit(ctx.conn, person)
-    run = {**ctx.run, "principal": "person:" + person["key"], "person_id": person["id"]}
     replaces = args.get("replaces")
-    if replaces:
-        path = file_path(ctx.app.workspace.root, "notes", replaces[5:])
-        if not path.exists():
-            raise Refusal("replaces: The note was not found.")
-    result = await notes.propose(ctx.app, ctx.conn, run, args["title"], args["text"], args["about"])
-    if replaces:
-        await ctx.conn.execute("UPDATE note_proposals SET file_name=%s WHERE id=%s",
-                               (replaces[5:], result["proposal_id"]))
-    return result
+    slug = re.sub(r"[^a-z0-9]+", "-", args["title"].lower()).strip("-")[:60] or "note"
+    target = replaces[5:] if replaces else f"{slug}-{uuid.uuid4().hex[:12]}.md"
+    path = file_path(ctx.app.workspace.root, "notes", target)
+    if replaces and not path.exists():
+        raise Refusal("replaces: The note was not found.")
+    before = path.read_text() if path.exists() else None
+    after = files.render(
+        {
+            "title": args["title"],
+            "about": args["about"],
+            "author": person["key"],
+            "created": datetime.now(UTC).isoformat(),
+            "visibility": "team",
+        },
+        args["text"],
+    )
+    row = await record(
+        ctx.app,
+        ctx.conn,
+        kind="note",
+        target=target,
+        title=args["title"],
+        before=before,
+        after=after,
+        person=person,
+        run_id=ctx.run["id"],
+        state="pending",
+    )
+    sent = await buttons.send_pending(ctx.app, ctx.conn, row, person["key"])
+    return {
+        "change_id": row["id"],
+        "state": "pending",
+        "card_sent": bool(sent),
+        "message": "The note waits for Keep.",
+    }
 
 
 async def note_save(ctx, args):

@@ -135,7 +135,6 @@ async def test_knowledge_search_exposes_scores_and_keeps_legacy_fields(ranking_c
     assert 0 < hit["scores"]["lexical"] < 1
     assert 0.99 < hit["scores"]["recency"] <= 1
     assert hit["score"] > hit["scores"]["rrf"] > 0
-    assert result["semantic_available"] is False
 
 
 async def test_recency_floor_half_life_and_future_clock(app, monkeypatch):

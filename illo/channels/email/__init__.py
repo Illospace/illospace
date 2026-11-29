@@ -90,7 +90,6 @@ async def perform_email(ctx, draft):
 async def setup(ctx) -> None:
     ctx.gateway.register("email", EmailAdapter(ctx))
     ctx.gateway.register_claim(unknown_sender)
-    ctx.draft_performers["email"] = perform_email
     ctx.draft_performers["email_draft"] = perform_email
     if ctx.config.email_host:
         if not (ctx.config.email_authserv_id or "").strip():

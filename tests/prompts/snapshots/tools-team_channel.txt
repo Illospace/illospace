@@ -21,7 +21,6 @@ github_search_issues: Search issues and pull requests in the configured reposito
 lanes_get: Read one lane by `id`: its summary, links, and last 5 events.
 lanes_mine: Same as `lanes_search`, limited to the lanes of the person you act for. Returns nothing in a run with no person.
 lanes_search: Search the lanes that this run can see: raw evidence from agent runs and GitHub with a source state (open = backlog, working, waiting_person, blocked, review, done, failed). Filter with `query`, `state`, `owner` (a person key), and `repo`. Returns counts by state and one line per lane with its id and link.
-list_link: Get a private link to your task list for 24 hours. A channel request sends it by DM. Set revoke to cancel all your list links.
 list_save: Save how the team does one type of work. Use key and only the fields to change. A new list needs name. Instructions replaces the body; add appends a paragraph. An owner creates lists and changes names, holders, or Done rules, unless memory.list_changes is everyone. A personal read blocks this tool. Say 'I will remember: …' only after allow.
 lists: Read the visible lists and their Done rules. Give a key to read the list instructions before you split or hand over work.
 note_forget: Delete one team note when a person asks you to forget it. Give its ref from `notes_search`. Only the author of the note or an owner can do this.

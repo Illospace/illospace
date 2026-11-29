@@ -5,14 +5,16 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from illo.memory import saves
-from illo.tools.notes import ProposeArgs
 from illo.tools.registry import Arguments, Tool
 
 PROFILES = frozenset({"person_dm", "team_channel", "agent_request"})
 Holder = Annotated[str, Field(pattern=r"^(person|agent):[a-z][a-z0-9_-]*$")]
 
 
-class NoteSave(ProposeArgs):
+class NoteSave(Arguments):
+    title: str = Field(min_length=1, max_length=200, pattern=r"^[^\r\n]+$")
+    text: str = Field(min_length=1, max_length=20000)
+    about: str = Field(default="", max_length=2000)
     replaces: str | None = Field(default=None, pattern=r"^note:[a-zA-Z0-9_.-]+\.md$")
 
 

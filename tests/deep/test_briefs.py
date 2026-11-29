@@ -11,12 +11,10 @@ from tests.asks.test_team_digest import seed_team
 from tests.tool_results import read_result
 
 
-@pytest.mark.parametrize("deep", [True, False])
 @pytest.mark.parametrize("team", [True, False])
-async def test_brief_modes(app, fake_brain, deep, team):
+async def test_brief_modes(app, fake_brain, team):
     ctx = app.state.ctx
     ctx.workspace = ctx.workspace.model_copy(deep=True)
-    ctx.workspace.config.digest.deep = deep
     if team:
         ctx.workspace.config.timezone = "UTC"
         ctx.workspace.config.digest.team = TeamDigestConfig(channel="C_ACME_TEAM")
@@ -34,12 +32,12 @@ async def test_brief_modes(app, fake_brain, deep, team):
     assert not request.web_search
     async with ctx.pool.connection() as conn:
         run = await one(conn, "SELECT route FROM runs WHERE id=%s", (request.run_id,))
-    assert (run["route"] == "deep") is deep
+    assert run["route"] == "deep"
     results = [read_result(r) for r in fake_brain.results]
-    assert [r["decision"] for r in results] == ["allow", "allow" if deep else "deny", "deny"]
+    assert [r["decision"] for r in results] == ["allow", "allow", "deny"]
     async with ctx.pool.connection() as conn:
         count = await one(conn, "SELECT count(*) AS n FROM deep_runs")
-    assert count["n"] == (1 if deep else 0)
+    assert count["n"] == 1
 
 
 

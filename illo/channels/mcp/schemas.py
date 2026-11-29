@@ -44,10 +44,6 @@ class GetResult(Arguments):
     event_id: str | None = None
     submission_id: str | None = None
     result_id: str | None = None
-    compact: bool = False
-    view: str | None = None
-    include_payload: bool = True
-    limit: int = 25
 
     @model_validator(mode="after")
     def require_id(self):

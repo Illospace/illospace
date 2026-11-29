@@ -41,7 +41,6 @@ INTERNAL_TOOLS = frozenset(
         "slack_send_dm",
         "slack_post_channel",
         "slack_read_thread",
-        "notes_propose",
         "note_save",
         "list_save",
         "note_forget",
@@ -52,7 +51,7 @@ INTERNAL_TOOLS = frozenset(
 )
 GRANT_PROFILES = {
     "board_coordinator": (READ_TOOLS - {"web_read_public_page"}) | {"slack_read_thread"},
-    "person_dm": (READ_TOOLS | TICKET_TOOLS | PERSONAL_TOOLS | INTERNAL_TOOLS) - {"notes_propose"},
+    "person_dm": READ_TOOLS | TICKET_TOOLS | PERSONAL_TOOLS | INTERNAL_TOOLS,
     "team_channel": READ_TOOLS | TICKET_TOOLS | {"asks_create", "slack_read_thread", "note_save", "list_save", "note_forget"},
     "tainted": frozenset({
         "github_search_issues", "github_get_issue", "github_create_issue", "claims_take",
@@ -64,7 +63,6 @@ GRANT_PROFILES = {
     | TICKET_TOOLS
     | {
         "asks_create",
-        "notes_propose",
         "note_save",
         "list_save",
         "note_forget",

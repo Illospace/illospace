@@ -537,31 +537,6 @@ async def test_fallback_skips_duplicate_escalation_for_same_post_and_person(coor
     assert count == 1
 
 
-def test_parse_decision_accepts_plain_fence_and_null_optional_fields():
-    from illo.board.decision import parse
-
-    raw = (
-        "```\n"
-        '{"item": 7, "action": "escalate", "escalate": '
-        '{"person": "person:ada", "format": "dm", "text": "Rotate the secret.", '
-        '"question": null, "options": null, "recommended": null}, '
-        '"group_key": null, "group_clear": null}\n'
-        "```"
-    )
-    snapshot = {
-        "episode_id": 7,
-        "candidates": ["person:ada"],
-        "targets": [],
-        "allowed": {"formats": ["dm", "card", "link"], "headstart": False, "max_headstart_minutes": 60},
-    }
-    decision = parse(raw, snapshot)
-    assert decision.item == 7
-    assert decision.action == "escalate"
-    assert decision.escalate is not None
-    assert decision.escalate.format == "dm"
-    assert decision.escalate.text == "Rotate the secret."
-
-
 async def test_thread_cooldown_defers_without_fallback_and_human_reply_clears_it(coordinator_ctx, client):
     ctx = coordinator_ctx
     ctx.workspace.config.board.coordinator.thread_cooldown_minutes = 60

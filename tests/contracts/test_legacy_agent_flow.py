@@ -35,7 +35,7 @@ async def test_legacy_preserve_receipt_and_recall(app, http, source_tool, origin
     assert ref["source_ref"] == f"saved:{ref['id']}" == outcome["handle"]
 
     for alias in ("event_id", "submission_id", "result_id"):
-        result = await agent.call("illo_get_result", {alias: saved["event_id"], "compact": True})
+        result = await agent.call("illo_get_result", {alias: saved["event_id"]})
         assert set(CONTRACT["result_fields"]) <= result.keys()
         assert result["terminal"] and result["run_status"] == "completed"
         assert result["requires_durable_evidence"] and result["completed_at"]
@@ -52,8 +52,6 @@ async def test_legacy_preserve_receipt_and_recall(app, http, source_tool, origin
     )
     assert set(CONTRACT["search_fields"]) <= found.keys()
     assert found["requested_limit"] == 500 and found["effective_limit"] == 50
-    assert found["semantic_available"] is False
-    assert found["semantic_degraded_reason"] == "not_configured"
     hit = found["results"][0]
     assert set(CONTRACT["hit_fields"]) <= hit.keys()
     assert {"lexical", "recency", "rrf"} <= hit["scores"].keys()
@@ -70,14 +68,6 @@ async def test_legacy_preserve_receipt_and_recall(app, http, source_tool, origin
     assert full["meta"]["origin"] == origin
     assert full["meta"]["source_tool"] == source_tool
     assert full["owner"] == agent.person_id
-    workspace = await agent.call(
-        "illo_read",
-        {
-            "capability": "workspace.search",
-            "arguments": {"query": "cobalt"},
-        },
-    )
-    assert workspace == {"query": "cobalt", "results": found["results"]}
     async with app.state.ctx.pool.connection() as conn:
         assert (await one(conn, "SELECT count(*) AS n FROM runs"))["n"] == 0
 

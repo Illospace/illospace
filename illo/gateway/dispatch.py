@@ -23,7 +23,6 @@ class Gateway:
         self.ctx = ctx
         self.run_manager = RunManager(ctx)
         self.adapters: dict[str, ChannelAdapter] = {}
-        self.direct_handlers = {}
         self.claims = []
         self.preparers = []
         self.payload_filters = []
@@ -36,10 +35,6 @@ class Gateway:
     def register(self, channel: str, adapter: ChannelAdapter) -> None:
         """A channel's setup hook registers its delivery adapter."""
         self.adapters[channel] = adapter
-
-    def register_direct(self, channel: str, kind: str, handler) -> None:
-        """Register a ledger action. The handler must check action ownership."""
-        self.direct_handlers[(channel, kind)] = handler
 
     def register_preparer(self, fn) -> None:
         """Register async fn(ctx, event, authority) -> InboundEvent | None.
@@ -90,7 +85,7 @@ class Gateway:
                 (authority.principal, authority.person_id, authority.tainted, event_id),
             )
         adapter = adapter or self.adapters.get(event.channel)
-        decision = "direct" if (event.channel, event.kind) in self.direct_handlers else "run"
+        decision = "run"
         try:
             if not adapter:
                 raise RuntimeError("The channel has no delivery adapter")
@@ -133,17 +128,12 @@ class Gateway:
             if not await admit_tainted_run(ctx, event, authority, event_id):
                 return {"decision": "ignore", "event_id": event_id}
             await adapter.show_working(event)
-            if decision == "direct":
-                text = await self.direct_handlers[(event.channel, event.kind)](
-                    ctx, event, authority
-                )
-            else:
 
-                async def relay(item):
-                    if hasattr(adapter, "show_progress"):
-                        await adapter.show_progress(event, item)
+            async def relay(item):
+                if hasattr(adapter, "show_progress"):
+                    await adapter.show_progress(event, item)
 
-                text = await self.run_manager.start_run(event, authority, event_id, relay)
+            text = await self.run_manager.start_run(event, authority, event_id, relay)
             await adapter.deliver_final(event, text)
             for finalize in self.finalizers:
                 try:

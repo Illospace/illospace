@@ -387,12 +387,6 @@ async def asks_cancel_mine(ctx, args):
     return {"cancelled": cancelled}
 
 
-async def asks_digest(ctx, args):
-    from illo.tools.digest import digest_snapshot_read
-
-    return await digest_snapshot_read(ctx, args)
-
-
 DESCRIPTIONS = {
     "asks_list": "List asks that this run can see (`state`: `open` by default, `answered`, or `all`). Optional `owner` or `requester` (person keys) filter the list. One line per ask with its id, kind, question, owner, status/answer, due time, and link.",
     "asks_get": "Read one ask by `id`: the question, its options, the recommended option, and the proof that the asker gave.",
@@ -401,7 +395,6 @@ DESCRIPTIONS = {
     "asks_answer_with_rule": "Answer an open ask with a standing rule of its owner: the ask `id` and the `rule_id` from `rules_list`. Code answers only when the rule matches one of the ask's options; else the result is `answered: false`. Never use it to decide yourself.",
     "asks_reassign": "Reassign an open ask (including board decisions) from its current owner to another teammate (`id`: ask id, `owner`: person key or name). Preserves the board thread link so the new owner's answer wakes the waiting agent.",
     "asks_cancel_mine": "Cancel an open ask that this person owns or asked, when they say it is no longer needed. To hand an ask over to another teammate instead, use `asks_reassign`. Returns `cancelled: true` or `false`.",
-    "asks_digest": "Older name of `digest_snapshot`, with the same result. Use `digest_snapshot`.",
 }
 
 
@@ -459,14 +452,6 @@ def register(registry):
             PERSON_PROFILES,
             lambda a: "ledger",
         ),
-        (
-            "asks_digest",
-            asks_digest,
-            Arguments,
-            "read",
-            frozenset({"person_dm"}),
-            lambda a: "ledger",
-        ),
     ]
     for name, handler, arguments, risk, profiles, destination in declarations:
         registry.add(
@@ -475,7 +460,7 @@ def register(registry):
                 "asks",
                 risk,
                 destination,
-                name == "asks_digest",
+                False,
                 handler,
                 DESCRIPTIONS[name],
                 arguments,
