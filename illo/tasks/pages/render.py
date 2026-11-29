@@ -84,38 +84,104 @@ def form(task_id, csrf, stamp, action, label, *, reason=False, board=False):
             + f'<button class="btn go">{e(label)}</button></form>')
 
 
+def _has_file(positions, position, item_index=0):
+    return (position, item_index) in positions or (item_index == 0 and position in positions)
+
+
+async def _image_fallback(ctx, picture, block, *, repo_images):
+    if 'url' in picture and block.get('image_link'):
+        from illo.asks import proof
+
+        address = str(normalize_url(picture['url']))
+        _, name = proof.address(address) or (address, address)
+        if not name.startswith('Picture: '):
+            name = 'Picture: ' + unquote(urlsplit(address).path.rsplit('/', 1)[-1])
+        return False, markdown.link(address, name)
+    if 'repo' in picture and repo_images:
+        try:
+            await images.read(ctx, picture, data=False)
+            return True, ''
+        except ValueError:
+            pass
+    return False, ''
+
+
+def _zoom_image(source, alt, *, label='', caption='', lazy=False):
+    loading = ' loading="lazy"' if lazy else ''
+    return (
+        f'<button type="button" class="g-zoom" data-lightbox-src="{source}" '
+        f'data-lightbox-label="{e(label)}" data-lightbox-caption="{e(caption)}" '
+        f'aria-label="Expand image"><img src="{source}" alt="{e(alt)}"{loading}></button>'
+    )
+
+
 async def block_html(ctx, file_base, position, block, person, *, files=(), posters=(), repo_images=True):
     kind = block['kind']
     heading = '<h2>' + e(block['title']) + '</h2>' if block.get('title') else ''
     image = ''
-    available = position in files
+    available = _has_file(files, position)
     if kind == 'video':
         source = f'{e(file_base)}/{position}'
         description = e(block['description'])
-        poster = f' poster="{source}?part=poster"' if position in posters else ''
+        poster = f' poster="{source}?part=poster"' if _has_file(posters, position) else ''
         player = (f'<video controls preload="metadata" playsinline src="{source}"{poster} '
                   f'aria-label="{description}"></video>' if available else
                   '<div class="missing">The video is not available.</div>')
         return ('<figure class="block video">' + heading + player
                 + '<figcaption>' + description + '</figcaption></figure>')
+    if kind == 'gallery':
+        layout = block.get('layout', 'grid')
+        if layout not in {'hero', 'grid', 'compare', 'strip', 'stack'}:
+            layout = 'grid'
+        rendered_items = []
+        for idx, item in enumerate(block.get('items') or ()):
+            source = f'{e(file_base)}/{position}?item={idx}'
+            item_available = _has_file(files, position, idx)
+            label_text = item.get('label', '')
+            label_html = '<span class="g-label">' + e(label_text) + '</span>' if label_text else ''
+            if item.get('kind') == 'video':
+                cap_text = item.get('caption') or item.get('description') or ''
+                desc = e(item.get('description') or cap_text or label_text or 'Video')
+                poster = f' poster="{source}&amp;part=poster"' if _has_file(posters, position, idx) else ''
+                media_html = (
+                    f'<video controls preload="metadata" playsinline src="{source}"{poster} '
+                    f'aria-label="{desc}"></video>'
+                    if item_available
+                    else '<div class="missing">The video is not available.</div>'
+                )
+            else:
+                cap_text = item.get('caption', '')
+                fallback_html = ''
+                picture = item.get('media')
+                if not item_available and isinstance(picture, dict):
+                    item_available, fallback_html = await _image_fallback(
+                        ctx, picture, item, repo_images=repo_images
+                    )
+                if item_available:
+                    alt_text = item.get('alt') or label_text or ''
+                    media_html = _zoom_image(source, alt_text, label=label_text, caption=cap_text, lazy=True)
+                elif fallback_html:
+                    media_html = fallback_html
+                else:
+                    media_html = '<div class="missing">The picture is not available.</div>'
+            cap_html = '<figcaption>' + e(cap_text) + '</figcaption>' if cap_text else ''
+            rendered_items.append('<figure class="g-item">' + label_html + media_html + cap_html + '</figure>')
+        return (
+            f'<section class="block gallery gallery-{layout}">'
+            + heading
+            + '<div class="g-grid">'
+            + ''.join(rendered_items)
+            + '</div></section>'
+        )
     picture = block.get('image')
     if not available and picture:
-        if 'url' in picture and block.get('image_link'):
-            from illo.asks import proof
-
-            address = str(normalize_url(picture['url']))
-            _, name = proof.address(address) or (address, address)
-            if not name.startswith('Picture: '):
-                name = 'Picture: ' + unquote(urlsplit(address).path.rsplit('/', 1)[-1])
-            image = markdown.link(address, name)
-        elif 'repo' in picture and repo_images:
-            try:
-                await images.read(ctx, picture, data=False)
-                available = True
-            except ValueError:
-                pass
+        available, image = await _image_fallback(ctx, picture, block, repo_images=repo_images)
     if available and (kind == 'image' or picture):
-        image = f'<img src="{e(file_base)}/{position}" alt="{e(block.get("alt", ""))}">'
+        source = f'{e(file_base)}/{position}'
+        if kind == 'image':
+            image = _zoom_image(source, block.get('alt', ''), label=block.get('title', ''), caption=block.get('caption', ''))
+        else:
+            image = f'<img src="{source}" alt="{e(block.get("alt", ""))}">'
     elif not image and (kind == 'image' or picture):
         image = '<div class="missing">The picture is not available.</div>'
     if kind == 'image':

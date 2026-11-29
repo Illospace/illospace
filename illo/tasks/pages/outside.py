@@ -141,23 +141,32 @@ def notes(blocks):
 
 async def prepare(ctx, blocks, *, store_refs=False, link_only=False):
     files = []
-    for position, block in enumerate(blocks):
-        image = block.get('image')
+
+    async def prepare_image(position, item_index, target, field):
+        image = target.get(field)
         if image and 'upload' not in image:
             if 'url' in image:
                 if link_only or not ctx.workspace.config.pages.outside_images:
                     # Keep the write-time choice when the setting changes or files expire.
-                    block['image_link'] = 'own' if link_only else True
+                    target['image_link'] = 'own' if link_only else True
                 else:
                     try:
                         data, kind = await fetch(image['url'])
                     except ValueError as exc:
                         raise refusal(position, str(exc)) from None
-                    files.append((position, kind, data))
+                    files.append((position, item_index, kind, data))
             else:
-                block['image'], data, kind = await images.read(ctx, image)
+                target[field], data, kind = await images.read(ctx, image)
                 if store_refs:
-                    files.append((position, kind, data))
+                    files.append((position, item_index, kind, data))
+
+    for position, block in enumerate(blocks):
+        if block['kind'] == 'gallery':
+            for item_index, item in enumerate(block.get('items') or ()):
+                if item.get('kind') == 'image':
+                    await prepare_image(position, item_index, item, 'media')
+        else:
+            await prepare_image(position, 0, block, 'image')
         if block['kind'] == 'checks':
             for item in block['items']:
                 if item['state'] != 'open' and item['checked_at'] is None:
@@ -166,46 +175,60 @@ async def prepare(ctx, blocks, *, store_refs=False, link_only=False):
 
 
 _OWNER = '(task_id=%s OR ask_id=%s OR board_post_id=%s)'
+_OWNER_F = '(f.task_id=%s OR f.ask_id=%s OR f.board_post_id=%s)'
 FILE_DATA = 'COALESCE(f.data, m.data)'
 FILE_SOURCE = ' FROM page_files f LEFT JOIN media_uploads m ON m.id=f.media_id'
-_FILE_POSITION = ' WHERE f.position=%s AND f.part=%s AND ' + _OWNER
+_FILE_POSITION = ' WHERE f.position=%s AND f.part=%s AND f.item_index=%s AND ' + _OWNER_F
+
+
+def _normalize_files(files):
+    normalized = []
+    for entry in files:
+        if len(entry) == 3:
+            position, kind, data = entry
+            normalized.append((position, 0, kind, data))
+        else:
+            position, item_index, kind, data = entry
+            normalized.append((position, item_index, kind, data))
+    return normalized
 
 
 async def replace(conn, files, *, task_id=None, ask_id=None, board_post_id=None):
     owner = (task_id, ask_id, board_post_id)
-    if files:
+    normalized = _normalize_files(files)
+    if normalized:
         # One lock for the store, so two writes cannot pass the limit together.
         await conn.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
     await conn.execute('DELETE FROM page_files WHERE ' + _OWNER, owner)
-    if files:
+    if normalized:
         used = await one(conn, """SELECT COALESCE(sum(octet_length(data)),0) AS bytes,
             COALESCE(sum(octet_length(data)) FILTER (WHERE board_post_id IS NOT NULL),0) AS board_bytes
             FROM page_files WHERE data IS NOT NULL""")
-        size = sum(len(data) for _, _, data in files)
+        size = sum(len(data) for _, _, _, data in normalized)
         if used['bytes'] + size > STORE_BYTES or (
             board_post_id is not None and used['board_bytes'] + size > BOARD_STORE_BYTES
         ):
-            raise refusal(files[0][0], FULL)
-        for position, kind, data in files:
-            await conn.execute("""INSERT INTO page_files(task_id,ask_id,board_post_id,position,media_type,data)
-                VALUES (%s,%s,%s,%s,%s,%s)""", (*owner, position, kind, data))
+            raise refusal(normalized[0][0], FULL)
+        for position, item_index, kind, data in normalized:
+            await conn.execute("""INSERT INTO page_files(task_id,ask_id,board_post_id,position,item_index,media_type,data)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)""", (*owner, position, item_index, kind, data))
 
 
 async def file_positions(conn, *, task_id=None, ask_id=None):
-    rows = await all_rows(conn, 'SELECT position,part FROM page_files WHERE ' + _OWNER,
+    rows = await all_rows(conn, 'SELECT position,part,item_index FROM page_files WHERE ' + _OWNER,
                           (task_id, ask_id, None))
-    return ({row['position'] for row in rows if row['part'] == 0},
-            {row['position'] for row in rows if row['part'] == 1})
+    return ({(row['position'], row['item_index']) for row in rows if row['part'] == 0},
+            {(row['position'], row['item_index']) for row in rows if row['part'] == 1})
 
 
-async def file_info(conn, position, *, part, task_id=None, ask_id=None, board_post_id=None):
+async def file_info(conn, position, *, part, item_index=0, task_id=None, ask_id=None, board_post_id=None):
     return await one(conn, f'SELECT f.id,f.media_type,octet_length({FILE_DATA}) AS size' + FILE_SOURCE + _FILE_POSITION,
-                     (position, part, task_id, ask_id, board_post_id))
+                     (position, part, item_index, task_id, ask_id, board_post_id))
 
 
-async def read(conn, position, *, part=0, task_id=None, ask_id=None, board_post_id=None):
+async def read(conn, position, *, part=0, item_index=0, task_id=None, ask_id=None, board_post_id=None):
     return await one(conn, f'SELECT {FILE_DATA} AS data,f.media_type' + FILE_SOURCE + _FILE_POSITION,
-                     (position, part, task_id, ask_id, board_post_id))
+                     (position, part, item_index, task_id, ask_id, board_post_id))
 
 
 async def cleanup(ctx):

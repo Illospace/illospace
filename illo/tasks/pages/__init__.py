@@ -94,31 +94,44 @@ async def write(conn, ctx, viewer, args, *, holder_only=False):
     """Write a page for a run of Illo's own model. This path makes no request to an outside address.
 
     The run holds its lock here, and its model read text that Illo does not trust. A picture address
-    from that model shows as a link.
+    from that model shows as a link. Uploaded files are allowed only if already team-visible or
+    referenced in a visible board/task/ask for the same scope.
     """
     if not enabled(ctx):
         raise tasks.TaskError("Task pages are off.")
     args = Write.model_validate(args).model_dump()
-    if media.refs(args["blocks"]):
-        raise tasks.TaskError("Only an agent can use an uploaded file.")
     try:
         files = await outside.prepare(ctx, args["blocks"], link_only=True)
     except ValueError as exc:
         raise tasks.TaskError(str(exc)) from None
-    return await _write(conn, ctx, viewer, args, files, holder_only=holder_only)
+    return await _write(conn, ctx, viewer, args, files, holder_only=holder_only, brain_media=True)
 
 
 @tasks._mutation
-async def _write(conn, ctx, viewer, args, files, *, holder_only=False, media_person_id=None):
+async def _write(conn, ctx, viewer, args, files, *, holder_only=False, media_person_id=None, brain_media=False):
     row = await tasks._require(conn, args["task"], viewer)
     if holder_only:
         tasks._working_holder(row, viewer)
     blocks = args["blocks"]
     await outside.replace(conn, files, task_id=row["id"])
     if media.refs(blocks):
-        if media_person_id is None:
+        if media_person_id is not None:
+            await media.bind(conn, media_person_id, blocks, task_id=row["id"])
+        elif brain_media:
+            person_id = row["owner_person_id"] if row["visibility"] == "private" else None
+            try:
+                await media.bind_visible(
+                    conn,
+                    blocks,
+                    visibility=row["visibility"],
+                    person_id=person_id,
+                    task_id=row["id"],
+                    unavailable_message="Only an agent can use an uploaded file.",
+                )
+            except ValueError as exc:
+                raise tasks.TaskError(str(exc)) from None
+        else:
             raise tasks.TaskError("Only an agent can use an uploaded file.")
-        await media.bind(conn, media_person_id, blocks, task_id=row["id"])
     before = await one(conn, "SELECT blocks FROM task_pages WHERE task_id=%s", (row["id"],))
     # The task lock is held, so no event of this task can come between this read and the write.
     last = await one(conn, "SELECT max(id) AS id FROM task_events WHERE task_id=%s", (row["id"],))
@@ -126,7 +139,7 @@ async def _write(conn, ctx, viewer, args, files, *, holder_only=False, media_per
         VALUES (%s,%s,%s,%s,%s) ON CONFLICT(task_id) DO UPDATE SET blocks=EXCLUDED.blocks,
         author=EXCLUDED.author,result_version=EXCLUDED.result_version,
         last_event_id=EXCLUDED.last_event_id,written_at=clock_timestamp()""",
-        (row["id"], Jsonb(blocks), viewer.actor, row["result_version"], last["id"]))
+        (row["id"], Jsonb(media.without_refs(blocks) if brain_media else blocks), viewer.actor, row["result_version"], last["id"]))
     if (row["state"] == "review" and (row["waits_for"] or "").startswith("person:")
             and viewer.actor.startswith("agent:") and (not before or _content(before["blocks"]) != _content(blocks))):
         # An agent changed the page after the work came back. No other message tells the reviewer.

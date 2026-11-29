@@ -405,3 +405,57 @@ body.frame{background:transparent; margin:0; min-height:0}
   .decide form[action$="/reply"]>.btn{justify-self:end}
   main.thread~.decide .in{padding:0}
 }
+/* Showcase posts keep full ink contrast and generous spacing */
+.post.illo.showcase{padding:1rem 0}
+.post.illo.showcase .prose{color:var(--ink); font-size:1rem}
+.kind.showcase{border-color:var(--ink); color:var(--ink); font-weight:600}
+/* Galleries: five context-driven layouts, ink on paper, responsive without colour */
+.gallery .g-grid{display:grid; gap:.65rem; padding:.55rem .95rem .85rem}
+:is(.f,.post) .gallery .g-grid{padding:0}
+.gallery-grid .g-grid{grid-template-columns:repeat(auto-fit,minmax(12rem,1fr))}
+.gallery-hero .g-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.gallery-hero .g-grid>.g-item:first-child{grid-column:1 / -1}
+.gallery-compare .g-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.gallery-compare .g-grid:has(>.g-item:nth-child(3)):not(:has(>.g-item:nth-child(4))){grid-template-columns:repeat(3,minmax(0,1fr))}
+.gallery-stack .g-grid{grid-template-columns:minmax(0,1fr); gap:.85rem}
+.gallery-strip .g-grid{display:flex; gap:.65rem; overflow-x:auto; scroll-snap-type:x proximity; padding-bottom:.35rem}
+.gallery-strip .g-item{flex:0 0 min(18rem,78%); scroll-snap-align:start}
+.g-item{margin:0; display:flex; flex-direction:column; gap:.3rem; min-width:0}
+.g-label{align-self:flex-start; font-size:.68rem; font-weight:600; letter-spacing:.03em; text-transform:uppercase;
+  color:var(--soft); border:1px solid var(--line); border-radius:99px; padding:.05rem .5rem; background:var(--bg)}
+.g-zoom{all:unset; display:block; width:100%; cursor:zoom-in; border-radius:var(--inner); overflow:hidden}
+.g-zoom:focus-visible{outline:2px solid var(--ink); outline-offset:2px}
+.g-zoom img,.g-item video{display:block; width:100%; height:auto; background:var(--bg); border-radius:var(--inner); border:1px solid var(--line)}
+.g-item figcaption{font-size:.78rem; color:var(--soft); line-height:1.35}
+:is(.f) .gallery-grid .g-grid,:is(.f) .gallery-hero .g-grid,:is(.f) .gallery-compare .g-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+:is(.f) .gallery-hero .g-grid>.g-item:first-child{grid-column:1 / -1}
+@media (max-width:34rem){
+  .gallery-hero .g-grid,.gallery-compare .g-grid,.gallery-compare .g-grid:has(>.g-item:nth-child(3)):not(:has(>.g-item:nth-child(4))){grid-template-columns:minmax(0,1fr)}
+}
+/* Visual media thumbnail strip on board thread cards */
+.card-media{display:grid; grid-template-columns:repeat(auto-fit,minmax(3.2rem,1fr)); gap:.35rem; margin:.5rem 0 .35rem; text-decoration:none}
+.card-media .thumb{position:relative; display:grid; place-items:center; aspect-ratio:16/10; border-radius:8px; overflow:hidden;
+  border:1px solid var(--line); background:var(--bg)}
+.card-media .thumb img{display:block; width:100%; height:100%; object-fit:cover}
+.card-media .thumb .play{position:absolute; width:1.35rem; height:1.35rem; border-radius:50%; display:grid; place-items:center;
+  background:var(--ink); color:var(--bg); font-size:.6rem; padding-left:.1rem; opacity:.88}
+.card-media .thumb.more{font-size:.76rem; font-weight:600; color:var(--soft); font-variant-numeric:tabular-nums}
+.card-media:hover .thumb{border-color:var(--ink)}
+/* Native dialog lightbox for full-size media inspection */
+dialog.lightbox{margin:auto; padding:0; border:1px solid var(--line); border-radius:var(--radius); background:var(--card); color:var(--ink);
+  max-width:min(94vw,76rem); max-height:92vh; overflow:hidden; box-shadow:var(--shadow)}
+dialog.lightbox::backdrop{background:rgba(11,11,11,.76); -webkit-backdrop-filter:blur(4px); backdrop-filter:blur(4px)}
+dialog.lightbox .lb-bar{display:flex; align-items:center; gap:.5rem; padding:.55rem .85rem; border-bottom:1px solid var(--line); background:var(--bg)}
+dialog.lightbox .lb-count{font-size:.78rem; color:var(--soft); font-variant-numeric:tabular-nums; margin-right:auto}
+dialog.lightbox .lb-btn{font:inherit; font-size:.82rem; font-weight:600; padding:.22rem .68rem; border:1px solid var(--line);
+  border-radius:99px; background:var(--card); color:var(--ink); cursor:pointer}
+dialog.lightbox .lb-btn:hover:not(:disabled){border-color:var(--ink)}
+dialog.lightbox .lb-btn:disabled{opacity:.35; cursor:default}
+dialog.lightbox .lb-stage{display:grid; place-items:center; padding:.75rem; background:var(--card); max-height:calc(92vh - 6.5rem); overflow:auto}
+dialog.lightbox .lb-stage img{display:block; max-width:100%; max-height:calc(92vh - 8rem); width:auto; height:auto; border-radius:var(--inner)}
+dialog.lightbox .lb-foot{display:flex; flex-wrap:wrap; align-items:baseline; gap:.45rem .65rem; padding:.55rem .95rem;
+  border-top:1px solid var(--line); background:var(--bg); font-size:.85rem}
+dialog.lightbox .lb-foot:empty{display:none}
+dialog.lightbox .lb-foot .g-label{margin:0}
+dialog.lightbox .lb-cap{color:var(--soft); margin:0}
+

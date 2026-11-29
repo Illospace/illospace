@@ -58,17 +58,30 @@ def mirror_response(request, data, media_type):
     return _partial(data[start:end + 1], media_type, len(data), start, end)
 
 
+def _item_index(request):
+    raw = request.query_params.get("item")
+    if raw is None or raw == "":
+        return 0
+    if not re.fullmatch(r"[0-9]{1,2}", raw):
+        return None
+    value = int(raw)
+    return value if 0 <= value < 12 else None
+
+
 async def file_response(conn, request, position, **owner):
     if not 0 <= position <= 2**31 - 1:
+        return None
+    item_index = _item_index(request)
+    if item_index is None:
         return None
     part = int(request.query_params.get("part") == "poster")
     requested = _range(request)
     if requested is None:
-        file = await outside.read(conn, position, part=part, **owner)
+        file = await outside.read(conn, position, part=part, item_index=item_index, **owner)
         if file:
             return Response(file["data"], media_type=file["media_type"], headers=HEADERS)
         return None
-    info = await outside.file_info(conn, position, part=part, **owner)
+    info = await outside.file_info(conn, position, part=part, item_index=item_index, **owner)
     return await _stored_range(conn, requested, info, outside.FILE_SOURCE + ' WHERE f.id=%s', outside.FILE_DATA)
 
 

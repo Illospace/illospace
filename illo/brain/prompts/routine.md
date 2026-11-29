@@ -7,5 +7,6 @@ You may:
 • Read the team ledger and the team tickets.
 • Create an ask, or send a DM to a teammate, when the routine says so.
 • Write a task's page with `page_write`, when that tool is present.
+• Put new screenshots or videos together on the board with `media_list`, `board_read`, and `board_show`, when those tools are present.
 
 If nothing needs attention, say so in one line.

@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from unicodedata import category
 
 import httpx
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from illo.tools.registry import Arguments
 from illo.tools.web import normalize_url
@@ -82,6 +82,37 @@ class Video(Arguments):
     description: str = Field(min_length=1, max_length=500)
 
 
+GalleryLayout = Literal["hero", "grid", "compare", "strip", "stack"]
+
+
+class GalleryItem(Arguments):
+    kind: Literal["image", "video"]
+    media: Upload | ImageRef | ImageUrl
+    poster: Upload | None = None
+    label: str = Field(default="", max_length=60)
+    caption: str = Field(default="", max_length=240)
+    alt: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def check_media_kind(self):
+        if self.kind == "video":
+            if not isinstance(self.media, Upload):
+                raise ValueError("Video items must use an uploaded file.")
+            if not (self.description or self.caption or self.label):
+                raise ValueError("Give a description, caption, or label for a video item.")
+        elif self.poster is not None:
+            raise ValueError("Only a video item can have a poster.")
+        return self
+
+
+class Gallery(Arguments):
+    kind: Literal["gallery"]
+    title: str = Field(default="", max_length=80)
+    layout: GalleryLayout = "grid"
+    items: list[GalleryItem] = Field(min_length=1, max_length=12)
+
+
 class Check(Arguments):
     claim: str = Field(max_length=200)
     state: Literal["yes", "no", "open"]
@@ -116,7 +147,7 @@ class Bars(Arguments):
     rows: list[Bar] = Field(min_length=1, max_length=12)
 
 
-Block = Annotated[Text | Preview | Image | Video | Checks | Bars, Field(discriminator="kind")]
+Block = Annotated[Text | Preview | Image | Video | Gallery | Checks | Bars, Field(discriminator="kind")]
 
 
 class Read(Arguments):

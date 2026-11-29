@@ -343,7 +343,12 @@ async def recent_board_threads(conn, since, limit: int = 15) -> list[dict]:
                   EXISTS (
                       SELECT 1 FROM board_posts hp
                       WHERE hp.thread_id = t.id AND hp.is_human
-                  ) AS human_participated
+                  ) AS human_participated,
+                  (
+                      SELECT count(*) FROM page_files f
+                      JOIN board_posts mp ON mp.id = f.board_post_id
+                      WHERE mp.thread_id = t.id AND f.part = 0
+                  ) AS media_count
         FROM board_threads t
         WHERE t.visibility = 'team' AND t.last_post_at > %s
         ORDER BY t.last_post_at DESC, t.id DESC
@@ -386,6 +391,8 @@ async def recent_board_threads(conn, since, limit: int = 15) -> list[dict]:
             "human_participated": bool(r["human_participated"]),
             "recent_posts": posts_by_thread.get(r["id"], []),
         }
+        if r["media_count"]:
+            entry["media_count"] = int(r["media_count"])
         if r["resolution_summary"]:
             entry["resolution_summary"] = " ".join(r["resolution_summary"].split())[:400]
         result.append(entry)
