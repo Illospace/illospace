@@ -94,8 +94,6 @@ async def manual(ctx, event, authority):
     phrase = re.sub(r"[.!?]+$", "", event.text.strip()).casefold()
     if phrase not in {"run the dream", "run dream now"}:
         return None
-    if event.payload.get("contains_outside_text"):
-        return None
     async with ctx.pool.connection() as conn:
         person = await people.by_slack_id(conn, event.sender)
         if not person:

@@ -21,6 +21,7 @@ async def test_rule_08_github_card_shows_exact_action_then_sends(
     _, token = rpc_token
     issue = await github_client.create_issue(REPO, "The issue to change", "Original body")
     await github_client.assign_issue(REPO, issue["number"], ["acme-ada-example"])
+    github_client.repositories[REPO] = {"private": False}
     github_client.calls.clear()
     result = await call(rpc, token, name, {"repo": REPO, "number": issue["number"], **extra})
     assert result["decision"] == "draft"

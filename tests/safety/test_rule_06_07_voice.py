@@ -70,7 +70,6 @@ async def test_rule_06_default_mode_never_sends_audio_out(voice_guard, slack_cli
         "forwarded",
         "from_automation",
         "outside_workspace",
-        "contains_outside_text",
     ],
 )
 async def test_rule_06_07_tainted_event_never_downloads_or_transcribes(

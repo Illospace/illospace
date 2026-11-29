@@ -71,7 +71,7 @@ async def team_interactions(conn, workspace, since, *, limit: int = 25):
             cid in private_ids
             or cid.startswith(("D", "G"))
             or row["channel_type"] in {"im", "mpim", "group"}
-            or row["channel_class"] == "private"
+            or row["channel_class"] != "team"
         ):
             continue
         items.append(
@@ -118,7 +118,7 @@ async def metrics(conn, since):
     ev = await one(
         conn,
         """SELECT
-            count(*) FILTER (WHERE channel='slack' AND principal='team' AND tainted=false AND status='handled') AS team_channel_turns,
+            count(*) FILTER (WHERE channel='slack' AND principal='team' AND tainted=false AND status='handled' AND payload->'payload'->>'channel_class'='team') AS team_channel_turns,
             count(*) FILTER (WHERE channel='slack' AND kind IN ('dm','message.im') AND tainted=false AND status='handled') AS dm_turns,
             count(*) FILTER (WHERE channel='team_digest' AND person_id IS NULL AND status='handled') AS team_briefs_posted
         FROM events WHERE created_at >= %s""",
@@ -157,7 +157,7 @@ async def metrics(conn, since):
     board = await one(
         conn,
         """SELECT
-            count(*) FILTER (WHERE outcome='completed' AND action IS DISTINCT FROM 'noop') AS board_actions,
+            count(*) FILTER (WHERE outcome='applied' AND action IS DISTINCT FROM 'nothing') AS board_actions,
             count(*) FILTER (WHERE outcome IN ('failed','error')) AS board_errors
         FROM board_coordinator_runs WHERE created_at >= %s""",
         (since,),

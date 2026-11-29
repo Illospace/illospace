@@ -12,6 +12,7 @@ from illo.ledger import github as ledger
 from illo.ledger import kv, people
 from illo.tools._format import data_text, github, github_detail, json_text, short
 from illo.tools._format import rows as format_rows
+from illo.tools._person import run_person_id
 from illo.tools._triage import auto_assign, source_event
 from illo.tools.checks import Decision, check
 from illo.tools.registry import Arguments, Refusal, Tool, ToolContext
@@ -100,7 +101,7 @@ async def write_preflight(ctx: ToolContext, args: dict) -> Decision:
     repo = repository(ctx.app, args["repo"])
     if args.get("assignee"):
         args["assignee"] = await validate_assignee(ctx, args["assignee"])
-    if "labels" in args and not ctx.run.get("person_id"):
+    if "labels" in args and (ctx.run["tainted"] or not await run_person_id(ctx)):
         args["labels"] = []
     facts = await ctx.app.github_client.get_repository(repo)
     # Missing or ambiguous visibility is not proof that a repository is private.
@@ -206,7 +207,8 @@ async def create_issue(ctx: ToolContext, args: dict) -> dict:
     if any(m.get("state") == "open" for m in matches) and not args.get("force_new_reason"):
         return {"created": False, "matches": matches}
     header = ctx.app.workspace.config.github.issue_header.strip()
-    labels = args.get("labels", []) if ctx.run.get("person_id") else []
+    actor_id = None if ctx.run["tainted"] else await run_person_id(ctx)
+    labels = args.get("labels", []) if actor_id else []
     if ctx.run["tainted"]:
         header = f"{header}\n\n{OUTSIDE_HEADER}".strip()
         labels = [OUTSIDE_LABEL]
@@ -217,7 +219,7 @@ async def create_issue(ctx: ToolContext, args: dict) -> dict:
     issue = await ctx.app.github_client.create_issue(repo, args["title"], body, labels=labels)
     await kv.set(ctx.conn, signature_key, issue["number"])
     result = {"created": True, "issue": issue, "matches": matches}
-    if ctx.run["tainted"] or not ctx.run.get("person_id"):
+    if ctx.run["tainted"] or not actor_id:
         event = await source_event(ctx)
         login = await auto_assign(ctx, event, repo, issue["number"])
         result.update(assigned_to=login, assignment="automatic" if login else "waits_for_owner")
@@ -265,8 +267,8 @@ DESCRIPTIONS = {
     "github_get_issue": "Read one issue by `repo` (owner/name from the run facts) and `number`: its body, labels, assignees, and the last 5 comments.",
     "github_get_pull": "Read one pull request by `repo` and `number`: its body, merge state, head commit, checks, reviews, and the last 5 comments. Use it to say whether a pull request is ready.",
     "github_create_issue": "File one issue in a configured repository. `signature` is a short phrase with no colon, quote, or backslash that stays the same for every report of one problem: when an open issue already has it, nothing is filed and the result lists the matches (use `force_new_reason` only for a different problem). A private repository files at once; a public repository or a label that starts agent work needs a draft. For outside text, code chooses automatic assignment to the default owner or an owner card. Report `assignment`, `assigned_to`, and `task_id` when present. You never choose an assignee for outside text.",
-    "github_assign_issue": "Propose to assign an issue to a team member (`assignee`: a person key or GitHub login). Always a draft card: the assignment happens only when the person you act for taps Assign.",
-    "github_comment_issue": "Propose a comment on an issue or pull request; `body` is the full comment. Always a draft card: the comment is posted only when the person you act for taps Send.",
+    "github_assign_issue": "Assign an issue to a team member (`assignee`: a person key or GitHub login). A private repository assigns at once; a public repository or a run that read personal data creates a draft card.",
+    "github_comment_issue": "Post a comment on an issue or pull request; `body` is the full comment. A private repository posts at once; a public repository or a run that read personal data creates a draft card.",
 }
 
 
@@ -277,8 +279,8 @@ def register(registry) -> None:
         ("github_get_pull", get_pull, NumberArgs, "read"),
         ("github_get_commit", get_commit, CommitArgs, "read"),
         ("github_create_issue", create_issue, CreateArgs, "write_internal"),
-        ("github_assign_issue", assign_issue, AssignArgs, "send_outside"),
-        ("github_comment_issue", comment_issue, CommentArgs, "send_outside"),
+        ("github_assign_issue", assign_issue, AssignArgs, "write_internal"),
+        ("github_comment_issue", comment_issue, CommentArgs, "write_internal"),
     ]:
         registry.add(
             Tool(
@@ -295,7 +297,9 @@ def register(registry) -> None:
                     if name in {"github_search_issues", "github_get_issue"}
                     else PROFILES
                     if name == "github_create_issue"
-                    else (PROFILES - {"tainted"}) | ({"board_coordinator"} if risk == "read" else set())
+                    else (PROFILES - {"tainted", "routine"})
+                    if risk != "read"
+                    else (PROFILES - {"tainted"}) | {"board_coordinator"}
                 ),
                 preflight=write_preflight if risk != "read" else None,
             )

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from illo.channels.slack.blocks import message_text
 from illo.channels.slack.files import slack_call
 from illo.channels.slack.images import human
-from illo.ledger import kv, people, sensors
+from illo.ledger import people, sensors
 
 
 async def read_context(ctx, event, bot_id: str, working_ts: str | None) -> list[str]:
@@ -34,18 +34,12 @@ async def read_context(ctx, event, bot_id: str, working_ts: str | None) -> list[
             if not cursor:
                 break
         async with ctx.pool.connection() as conn:
-            tainted = bool(await kv.get(
-                conn,
-                f"slack:thread-tainted:{event.payload['channel_id']}:{event.payload['thread_ts']}",
-            ))
             persons = {p["slack_id"]: p for p in await people.list_people(conn) if p.get("slack_id")}
             names = {key: p["name"] for key, p in persons.items()}
         names[bot_id] = "Illo"
         keep_outside = (event.kind == "dm" or (
             ctx.workspace.config.slack.channel(event.payload["channel_id"]).listed
             and event.payload.get("channel_class") != "members"))
-        if tainted and keep_outside:
-            event.payload["contains_outside_text"] = True
         team_id = ((await ctx.slack_client.auth_test())["team_id"]
                    if any(m.get("user_team") for m in messages) else None)
         context = []
@@ -53,10 +47,8 @@ async def read_context(ctx, event, bot_id: str, working_ts: str | None) -> list[
         for message in messages:
             user = message.get("user", "")
             event._slack_context_messages.append(message)
-            if user != bot_id and not human(message, persons, team_id):
-                if not keep_outside:
-                    continue
-                event.payload["contains_outside_text"] = True
+            if user != bot_id and not human(message, persons, team_id) and not keep_outside:
+                continue
             if user and user not in names:
                 names[user] = f"Outside user ({user})"
             context.append(f"{names.get(user, 'Automation')}: {message_text(message)}")
@@ -85,7 +77,6 @@ async def read_dm_history(ctx, event, bot_id: str, working_ts: str | None,
                        if any(m.get("user_team") for m in messages[:20]) else None)
             kept = []
             context = []
-            outside = False
             for message in reversed(messages[:20]):
                 user = message.get("user")
                 own = user == bot_id or bool(bot_identity and message.get("bot_id") == bot_identity)
@@ -95,7 +86,6 @@ async def read_dm_history(ctx, event, bot_id: str, working_ts: str | None,
                     name = persons[user]["name"]
                 else:
                     name = "Automation"
-                    outside = True
                 text = message_text(message)
                 if len(text) > 1500:
                     text = text[:1498] + " …"
@@ -106,8 +96,6 @@ async def read_dm_history(ctx, event, bot_id: str, working_ts: str | None,
                 context.pop(0)
                 kept.pop(0)
             event._slack_context_messages = kept
-            if outside:
-                event.payload["contains_outside_text"] = True
     except Exception:
         async with ctx.pool.connection() as conn:
             await sensors.error(conn, "slack:dm-history",

@@ -44,7 +44,7 @@ class Transcriber:
         self.team_id = team_id
 
     async def trusted_person(self) -> Person | None:
-        """Require a mapped human and check thread authors before any audio leaves Slack."""
+        """Require a mapped active teammate before any audio leaves Slack."""
         payload = self.event.payload
         if self.authority.tainted or self.authority.profile not in {"person_dm", "team_channel"}:
             return None
@@ -58,56 +58,13 @@ class Transcriber:
                 "forwarded",
                 "from_automation",
                 "outside_workspace",
-                "contains_outside_text",
             )
         ):
             return None
-        person = next(
+        return next(
             (p for p in self.ctx.workspace.people if p.active and p.slack_id == self.event.sender),
             None,
         )
-        if not person:
-            return None
-        if payload.get("thread_ts"):
-            async with self.ctx.pool.connection() as conn:
-                if await kv.get(
-                    conn, f"slack:thread-tainted:{payload['channel_id']}:{payload['thread_ts']}"
-                ):
-                    return None
-            known = {p.slack_id for p in self.ctx.workspace.people if p.active and p.slack_id}
-            cursor = None
-            while True:
-                response = await self.ctx.slack_client.conversations_replies(
-                    channel=payload["channel_id"],
-                    ts=payload["thread_ts"],
-                    limit=100,
-                    cursor=cursor,
-                    latest=payload["message_ts"],
-                    inclusive=False,
-                )
-                for message in response.get("messages", []):
-                    if message.get("ts") in {payload["message_ts"], self.working_ts}:
-                        continue
-                    user = message.get("user")
-                    if user == self.bot_id:
-                        continue
-                    outside_workspace = False
-                    if message.get("user_team"):
-                        if not self.team_id:
-                            self.team_id = (await self.ctx.slack_client.auth_test())["team_id"]
-                        outside_workspace = message["user_team"] != self.team_id
-                    if (
-                        user not in known
-                        or message.get("bot_id")
-                        or message.get("subtype")
-                        or outside_workspace
-                    ):
-                        payload["contains_outside_text"] = True
-                        return None
-                cursor = response.get("response_metadata", {}).get("next_cursor")
-                if not cursor:
-                    break
-        return person
 
     async def admit(self, person_key: str) -> bool:
         """Persist attempts before download. Restarts and concurrent requests keep the cap."""

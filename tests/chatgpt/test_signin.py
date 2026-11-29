@@ -325,7 +325,6 @@ async def test_claim_secrets_stay_out_of_ledger_and_logs(
     {"payload": {"bot_id": "B_EXAMPLE"}},
     {"payload": {"webhook": True}},
     {"payload": {"form": True}},
-    {"payload": {"contains_outside_text": True}},
     {"suffix": " please"},
     {"prefix": "please "},
 ])

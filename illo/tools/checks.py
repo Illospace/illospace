@@ -132,7 +132,7 @@ def in_grant(run: dict, tool) -> bool:
             if tool.name == "web_fetch":
                 return run["deep_kind"] not in {"brief", "dream"}
             return tool.name not in {"findings_list", "finding_add"} or run["deep_kind"] == "scout"
-        if tool.name in {"connectors_list", "connectors_call", "aws_read"} and tool.risk == "read":
+        if tool.name in {"connectors_list", "connectors_call", "aws_read", "drive_shared_search", "drive_shared_get"} and tool.risk == "read":
             return run["deep_kind"] != "dream"
         if tool.name in {"web_read_public_page", "brief_settings"} or tool.family in {"connect", "connectors", "memory"}:
             return False
@@ -159,7 +159,7 @@ def scope(run: dict, tool) -> Decision:
     deep = run.get("deep_kind")
     if tool.name in {"web_fetch", "web_read_public_page"} and run.get("customer_read"):
         return Decision("deny", "This run read customer data. The web is closed for this run.")
-    if tool.name == "deep_start" and not run.get("customer_read") and (run.get("outside_read") or run.get("web_read")):
+    if tool.name == "deep_start" and (run.get("outside_read") or run.get("web_read")):
         return Decision("deny", "Deep work needs a team request that has not read outside text.")
     if deep and (run["tainted"] or run["principal"] == "outsider"):
         return Decision("deny", "A deep run needs team authority.")

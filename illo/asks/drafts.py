@@ -153,8 +153,10 @@ async def perform(ctx, draft):
     ):
         raise ValueError("The draft no longer matches the registered action")
     async with ctx.pool.connection() as conn:
+        from illo.tools._person import run_actor_id
+
         run = await runs.get(conn, draft["run_id"])
-        if run["person_id"] != draft["approver_person_id"]:
+        if await run_actor_id(conn, run) != draft["approver_person_id"]:
             raise ValueError("The requester does not own this draft")
         await tool.handler(ToolContext(conn, run, ctx), args)
 
@@ -189,8 +191,10 @@ async def handle(ctx, person, action):
             and draft["content"]["arguments"]["auth"] == "oauth"
         ):
             return
+        from illo.tools._person import run_actor_id
+
         run = await runs.get(conn, draft["run_id"])
-        if not run or run["person_id"] != person["id"]:
+        if not run or await run_actor_id(conn, run) != person["id"]:
             return
         if draft["state"] != "pending":
             await sync_card(ctx, conn, draft)

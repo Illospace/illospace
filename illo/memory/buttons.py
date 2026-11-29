@@ -147,7 +147,7 @@ async def prepare(ctx, event, authority):
     """
     if (event.channel != "slack" or authority.tainted or not event.text.strip()
             or authority.profile not in {"person_dm", "team_channel"}
-            or any(event.payload.get(k) for k in ("bot", "bot_id", "webhook", "form", "outside_workspace", "contains_outside_text"))):
+            or any(event.payload.get(k) for k in ("bot", "bot_id", "webhook", "form", "outside_workspace"))):
         return None
     thread = event.payload.get("thread_ts") or event.reply_to
     channel = event.payload.get("channel_id")

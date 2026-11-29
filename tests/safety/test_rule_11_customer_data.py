@@ -251,10 +251,12 @@ async def test_aws_sets_flag_before_io_and_marks_result(app, rpc, rpc_token, mon
 
 @pytest.mark.parametrize("team", [False, True])
 async def test_deep_start_inherits_customer_flag_from_parent(app, replay, fake_brain, team):
+    from illo.tools._format import data_text
+
     ctx = app.state.ctx
 
     async def customer(ctx, args):
-        return "Customer log data"
+        return data_text("aws", "Customer log data")
 
     original = ctx.registry.tools["aws_read"]
     ctx.registry.tools["aws_read"] = replace(original, handler=customer)
@@ -283,6 +285,27 @@ async def test_deep_start_inherits_customer_flag_from_parent(app, replay, fake_b
     async with ctx.pool.connection() as conn:
         deep_run = await runs.get(conn, row["run_id"])
     assert deep_run["customer_read"]
+
+
+async def test_customer_read_does_not_bypass_outside_read_for_deep_start(app, replay, fake_brain):
+    from illo.tools._format import data_text
+
+    ctx = app.state.ctx
+
+    async def customer(ctx, args):
+        return data_text("aws", "Customer log data")
+
+    ctx.registry.tools["aws_read"] = replace(ctx.registry.tools["aws_read"], handler=customer)
+    ctx.github_client.issues = [
+        {"number": 1, "title": "Test", "repo": "acme-example/engine", "body": "Untrusted issue text"}
+    ]
+    fake_brain.script = [
+        {"name": "github_get_issue", "arguments": {"repo": "acme-example/engine", "number": 1}},
+        {"name": "aws_read", "arguments": {"service": "logs", "operation": "GetQueryResults"}},
+        {"name": "deep_start", "arguments": {"job": "Run deep work", "reason": "After outside read"}},
+    ]
+    await replay(payload={"channel_id": "D_EXAMPLE", "message_ts": "2"})
+    assert [read_result(r)["decision"] for r in fake_brain.results] == ["allow", "allow", "deny"]
 
 
 @pytest.mark.parametrize("auth", ["api_key", "chatgpt"])

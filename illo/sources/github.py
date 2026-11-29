@@ -111,11 +111,14 @@ async def perform_draft(ctx, draft: dict) -> dict:
         raise ValueError("The draft destination does not match the stored action")
     repository(ctx, args["repo"])
     async with ctx.pool.connection() as conn:
+        from illo.tools._person import run_actor_id
+
         run = await runs.get(conn, draft["run_id"])
-        if not run or run["person_id"] != draft["approver_person_id"]:
+        requester = await run_actor_id(conn, run)
+        if not run or requester != draft["approver_person_id"]:
             raise ValueError("The draft approver is not the requester")
         person = await conn.execute(
-            "SELECT id FROM people WHERE id=%s AND active", (run["person_id"],)
+            "SELECT id FROM people WHERE id=%s AND active", (requester,)
         )
         if not await person.fetchone():
             raise ValueError("The requester is not active")

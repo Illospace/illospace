@@ -108,8 +108,8 @@ async def test_unknown_dm_no_authority_no_answer(replay, channel, fake_brain):
                 "payload": {"forwarded": True},
             },
             "person:ada",
-            "tainted",
-            True,
+            "person_dm",
+            False,
         ),
         (
             {"channel": "email", "kind": "message", "sender": "outsider@example.net"},

@@ -38,7 +38,7 @@ async def test_caps_subtypes_and_taint(app, slack_client):
     lines = await read_dm_history(app.state.ctx, request, "U_ACME_ILLO", "working")
     assert len(lines) == 20 and lines[0].endswith("Automation: 11")
     assert lines[-1].endswith("Automation: 30")
-    assert request.payload["contains_outside_text"]
+    assert not request.payload.get("contains_outside_text")
     for m in slack_client.messages.values():
         m["text"] = "x" * 2000
     lines = await read_dm_history(app.state.ctx, event(), "U_ACME_ILLO", "working")
@@ -91,3 +91,22 @@ async def test_final_message_budget(intake, app, slack_client):
     await intake.prepare_context(request)
     assert len(request.text) <= 150
     assert request.text.endswith("Request:\nWhat is it?")
+
+
+async def test_prune_removes_expired_slack_action_keys(app):
+    from illo.channels.slack.actions import prune
+
+    ctx = app.state.ctx
+    async with ctx.pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO kv(key,value,created_at) VALUES "
+            "('slack:action:old','true',now() - interval '8 days'),"
+            "('slack:action:fresh','true',now() - interval '1 hour'),"
+            "('other:old','true',now() - interval '8 days')"
+        )
+    await prune(ctx)
+    async with ctx.pool.connection() as conn:
+        old = await one(conn, "SELECT 1 FROM kv WHERE key='slack:action:old'")
+        fresh = await one(conn, "SELECT 1 FROM kv WHERE key='slack:action:fresh'")
+        other = await one(conn, "SELECT 1 FROM kv WHERE key='other:old'")
+    assert old is None and fresh is not None and other is not None

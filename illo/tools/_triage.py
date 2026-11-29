@@ -26,7 +26,6 @@ def trusted(ctx, event):
         payload.get("from_automation") is True
         and payload.get("bot_id") in config.triage.auto_assign.slack_bots
         and payload.get("outside_workspace") is False
-        and not payload.get("contains_outside_text")
         and not payload.get("thread_ts")
         and not payload.get("form")
         and channel.listed and channel.mode != "off" and channel.visibility == "team"

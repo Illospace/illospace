@@ -408,7 +408,7 @@ async def handle(ctx, person, action):
 
 
 async def claim_back(ctx, event, authority):
-    if event.channel != "slack" or authority.tainted or event.payload.get("contains_outside_text"):
+    if event.channel != "slack" or authority.tainted:
         return None
     async with ctx.pool.connection() as conn:
         person = await people.by_slack_id(conn, event.sender)
@@ -434,7 +434,7 @@ async def claim_back(ctx, event, authority):
 
 
 async def context(ctx, event):
-    if event.payload.get("contains_outside_text") or event.payload.get("bot") or event.payload.get("outside_workspace"):
+    if event.payload.get("bot") or event.payload.get("outside_workspace"):
         return None
     async with ctx.pool.connection() as conn:
         person = await people.by_slack_id(conn, event.sender)

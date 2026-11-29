@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from illo.db import Connection, one
 from illo.ledger import audit, drafts
 from illo.tools._format import Compact, json_text
+from illo.tools._person import run_person_id
 from illo.tools.checks import PROFILE_NAMES, Decision, check, scope
 
 MAX_RESULT_CHARS = 12_000
@@ -207,7 +208,11 @@ class Registry:
             for _, tool in sorted(self.tools.items())
             if tool.name not in {"asks_digest"}
             and not (tool.name in {"page_read", "page_write"} and not run.get("pages_enabled"))
-            and not (tool.risk == "send_outside" and run.get("person_id") is None)
+            and not (
+                tool.risk == "send_outside"
+                and run.get("person_id") is None
+                and run.get("profile") != "team_channel"
+            )
             and scope(run, tool).outcome == "allow"
         ]
 
@@ -262,18 +267,20 @@ class Registry:
                             decision, reason = "deny", f"The tool refused the call: {exc}"
                         except Exception:
                             decision, reason = "deny", "The tool failed"
-                    elif ctx.run["person_id"] is None:
-                        decision, reason = "deny", "A draft needs a person to approve it"
                     else:
-                        row = await drafts.create(
-                            ctx.conn,
-                            run_id=ctx.run["id"],
-                            approver_person_id=ctx.run["person_id"],
-                            kind=name,
-                            destination=tool.destination(validated),
-                            content={"tool": name, "arguments": validated},
-                        )
-                        result = {"draft_id": row["id"], "state": "pending"}
+                        approver = await run_person_id(ctx)
+                        if approver is None:
+                            decision, reason = "deny", "A draft needs a person to approve it"
+                        else:
+                            row = await drafts.create(
+                                ctx.conn,
+                                run_id=ctx.run["id"],
+                                approver_person_id=approver,
+                                kind=name,
+                                destination=tool.destination(validated),
+                                content={"tool": name, "arguments": validated},
+                            )
+                            result = {"draft_id": row["id"], "state": "pending"}
                 elif decision == "allow":
                     # Keep the flag even if the remote call fails after it receives data.
                     if tool.customer_data:
@@ -289,7 +296,11 @@ class Registry:
                     try:
                         async with ctx.conn.transaction():
                             result = await tool.handler(ctx, validated)
-                            if tool.risk == "read" and '<outside_data source=' in json_text(result):
+                            if (
+                                tool.risk == "read"
+                                and tool.name != "aws_read"
+                                and '<outside_data source=' in json_text(result)
+                            ):
                                 await ctx.conn.execute("UPDATE runs SET outside_read=true WHERE id=%s", (ctx.run["id"],))
                                 ctx.run["outside_read"] = True
                             if tool.risk == "read" and _has_private_data(result):

@@ -93,14 +93,16 @@ async def test_rule_06_ask_answer_uses_typed_text_only(app, fake_brain):
     assert not fake_brain.requests
 
 
-async def test_rule_06_bot_blocks_in_thread_keep_taint(app, fake_brain, slack_client):
+async def test_rule_06_bot_blocks_in_thread_stay_delimited(app, fake_brain, slack_client):
     slack_client.messages = {"root": {
         "ts": "100.1", "bot_id": "B_ACME", "text": "Summary",
         "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "Full outside data"}}],
     }}
     intake = SlackIntake(app.state.ctx, "U_ACME_ILLO")
     await intake.receive(payload("D_ACME_ADA", "Please explain", "Please explain", thread_ts="100.1"))
+    assert '<outside_data source="thread">' in fake_brain.requests[-1].user_message
     assert "Full outside data" in fake_brain.requests[-1].user_message
+    assert "\n\nRequest:\nPlease explain" in fake_brain.requests[-1].user_message
     async with app.state.ctx.pool.connection() as conn:
         run = await one(conn, "SELECT * FROM runs")
-    assert run["tainted"] and run["profile"] == "tainted"
+    assert not run["tainted"] and run["profile"] == "person_dm"

@@ -45,3 +45,11 @@ async def dispatch(ctx: "AppContext", payload: dict) -> None:
             async with ctx.pool.connection() as conn:
                 await conn.execute("DELETE FROM kv WHERE key=%s", (key,))
             raise
+
+
+async def prune(ctx: "AppContext") -> None:
+    """Remove expired Slack click idempotency keys so kv stays bounded."""
+    async with ctx.pool.connection() as conn:
+        await conn.execute(
+            "DELETE FROM kv WHERE starts_with(key, 'slack:action:') AND created_at < now() - interval '7 days'"
+        )
