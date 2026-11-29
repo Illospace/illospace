@@ -3,76 +3,11 @@
 from dataclasses import dataclass
 from typing import Literal
 
-READ_TOOLS = frozenset(
-    {
-        "people_list",
-        "people_get",
-        "lanes_search",
-        "lanes_get",
-        "lanes_mine",
-        "asks_list",
-        "asks_get",
-        "rules_list",
-        "search_all",
-        "search_get",
-        "notes_search",
-        "github_search_issues",
-        "github_get_issue",
-        "github_get_pull",
-        "web_read_public_page",
-    }
-)
-TICKET_TOOLS = frozenset(
-    {
-        "github_create_issue",
-        "github_assign_issue",
-        "github_comment_issue",
-        "claims_take",
-    }
-)
-PERSONAL_TOOLS = frozenset(
-    {"mail_search", "mail_get", "calendar_list", "drive_search", "drive_get"}
-)
-INTERNAL_TOOLS = frozenset(
-    {
-        "asks_create",
-        "asks_answer_with_rule",
-        "rules_remove_mine",
-        "slack_send_dm",
-        "slack_post_channel",
-        "slack_read_thread",
-        "note_save",
-        "list_save",
-        "note_forget",
-        "connectors_list",
-        "connectors_call",
-        "email_draft",
-    }
-)
-GRANT_PROFILES = {
-    "board_coordinator": (READ_TOOLS - {"web_read_public_page"}) | {"slack_read_thread"},
-    "person_dm": READ_TOOLS | TICKET_TOOLS | PERSONAL_TOOLS | INTERNAL_TOOLS,
-    "team_channel": READ_TOOLS | TICKET_TOOLS | {"asks_create", "slack_read_thread", "note_save", "list_save", "note_forget"},
-    "tainted": frozenset({
-        "github_search_issues", "github_get_issue", "github_create_issue", "claims_take",
-        "web_read_public_page", "connectors_list", "connectors_call", "skills_get",
-        "lists", "task_list", "task_get",
-    }),
-    "routine": READ_TOOLS | TICKET_TOOLS | {"asks_create", "slack_send_dm"},
-    "agent_request": READ_TOOLS
-    | TICKET_TOOLS
-    | {
-        "asks_create",
-        "note_save",
-        "list_save",
-        "note_forget",
-        "slack_read_thread",
-        "connectors_list",
-        "connectors_call",
-    },
-}
+from illo.brain.profiles import GRANT_PROFILE_NAMES, PROFILES
+from illo.brain.profiles import PROFILE_NAMES as PROFILE_NAMES
 
-PROFILE_NAMES = frozenset(GRANT_PROFILES) | {"outsider", "comms_review"}
+# Canonical set of active tool-grant profile names (kept exported for tests).
+GRANT_PROFILES = GRANT_PROFILE_NAMES
 
 
 @dataclass(frozen=True)
@@ -90,16 +25,6 @@ def effective_profile(run: dict) -> str:
     return "tainted" if run["tainted"] else run["profile"]
 
 
-def grant_names(run: dict) -> frozenset[str]:
-    """The default grant by tool name. A tool with its own `profiles` does not use it."""
-    profile = effective_profile(run)
-    if profile == "comms_review":
-        return frozenset()
-    if profile == "outsider":
-        return frozenset({"web_read_public_page"})
-    return frozenset(GRANT_PROFILES.get(profile, ()))
-
-
 DREAM_TOOLS = frozenset(
     {
         "dream_snapshot",
@@ -113,10 +38,7 @@ DREAM_WRITE_TOOLS = frozenset({"dream_write_file", "dream_delete_note", "dream_r
 
 
 def in_grant(run: dict, tool) -> bool:
-    """A tool is in the grant when it names the profile, or when the default data names the tool.
-
-    A tool family states `profiles` on its own tools, so two builders never edit one list.
-    """
+    """A tool is in the grant when the profile spec and the tool's explicit `profiles` allow it."""
     if tool.name in DREAM_TOOLS:
         return run.get("deep_kind") == "dream" and not run.get("tainted") and run.get("principal") == "team"
     if run.get("deep_kind"):
@@ -136,20 +58,19 @@ def in_grant(run: dict, tool) -> bool:
             return False
         if tool.risk != "read":
             return tool.family == "tasks" and run["deep_kind"] == "request"
-    # Quarantined Auto Mode review runs get zero tools.
-    if effective_profile(run) == "comms_review":
+    profile = effective_profile(run)
+    spec = PROFILES.get(profile)
+    if spec is None or spec.zero_tools:
         return False
-    # Outside text has one closed grant, including tools with explicit profiles.
-    if effective_profile(run) == "tainted" and tool.name not in GRANT_PROFILES["tainted"]:
+    # Closed allowlists (tainted, comms_review) cap the grant even if a tool lists the profile.
+    if spec.closed_tool_grant is not None and tool.name not in spec.closed_tool_grant:
         return False
     if not run.get("deep_kind") and run.get("event_channel") in {"digest", "team_digest"}:
         allowed = "team_snapshot" if run["principal"] == "team" else "digest_snapshot"
         if tool.name != allowed:
             return False
     profiles = getattr(tool, "profiles", None)
-    if profiles is not None:
-        return effective_profile(run) in profiles
-    return tool.name in grant_names(run)
+    return profiles is not None and profile in profiles
 
 
 def scope(run: dict, tool) -> Decision:

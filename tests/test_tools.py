@@ -8,9 +8,20 @@ from illo.tools.checks import GRANT_PROFILES, check, destination, risk, scope
 from illo.tools.registry import Registry, Tool
 
 
-def tool(name="lanes_search", risk="read", target="ledger", personal=False):
-    return SimpleNamespace(name=name, family=name.split("_", 1)[0], risk=risk,
-                           destination=lambda a: target, personal=personal)
+def tool(name="lanes_search", risk="read", target="ledger", personal=False, profiles=None):
+    default_profiles = (
+        frozenset({"person_dm"})
+        if personal
+        else frozenset({"person_dm", "team_channel", "routine", "agent_request", "board_coordinator"})
+    )
+    return SimpleNamespace(
+        name=name,
+        family=name.split("_", 1)[0],
+        risk=risk,
+        destination=lambda a: target,
+        personal=personal,
+        profiles=default_profiles if profiles is None else profiles,
+    )
 
 
 def authority(**changes):
@@ -28,6 +39,7 @@ def authority(**changes):
 def test_profile_lists_only_registered_tools(profile):
     registry = Registry()
     registry.discover()
+    assert all(entry.profiles is not None for entry in registry.tools.values())
     run = authority(profile=profile)
     names = {t["name"] for t in registry.list_tools(run)}
     assert names <= registry.tools.keys()
@@ -39,7 +51,7 @@ def test_profile_lists_only_registered_tools(profile):
 
 
 def test_scope_denies_missing_grant():
-    assert scope(authority(profile="team_channel"), tool("rules_remove_mine")).outcome == "deny"
+    assert scope(authority(profile="team_channel"), tool("rules_remove_mine", profiles=frozenset({"person_dm"}))).outcome == "deny"
     assert scope(authority(profile="unknown"), tool()).outcome == "deny"
 
 
@@ -176,3 +188,13 @@ def test_team_brief_grant_uses_only_the_team_snapshot(channel):
     registry.discover()
     run = authority(principal="team", person_id=None, profile="routine", event_channel=channel)
     assert [t["name"] for t in registry.list_tools(run)] == ["team_snapshot"]
+
+
+def test_outsider_grant_matches_profile_spec():
+    from illo.brain.profiles import OUTSIDER_TOOLS
+
+    registry = Registry()
+    registry.discover()
+    run = authority(principal="outsider", person_id=None, profile="tainted", tainted=True)
+    assert {t["name"] for t in registry.list_tools(run)} == OUTSIDER_TOOLS
+

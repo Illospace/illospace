@@ -314,3 +314,58 @@ def test_board_coordinator_loads_opt_in_rules(example):
     assert "concise chief of staff voice" in text
     assert "general team rule" not in text
 
+
+def test_slack_format_omitted_for_email_and_internal_deep_kinds(example):
+    email_prompt = build(example, "person:ada", "person_dm", now=NOW, event_channel="email")
+    assert "## Slack format" not in email_prompt
+    for deep_kind in ("dream", "check", "scout"):
+        prompt = build(
+            example,
+            "team",
+            "routine",
+            now=NOW,
+            event_channel="deep",
+            deep_kind=deep_kind,
+        )
+        assert "## Slack format" not in prompt, deep_kind
+
+
+def test_validate_workspace_prompts_catches_oversized_deep_brief(example):
+    from illo.brain.prompts import MAX_PROMPT_CHARS, _memory_facts, validate_workspace_prompts
+    from illo.workspace import RuleFile
+
+    changed = example.model_copy(deep=True)
+    changed.rules = []
+    changed.skills = []
+    deep_len = (
+        len(
+            build(
+                changed,
+                "team",
+                "team_channel",
+                None,
+                event_channel="deep",
+                brief_channel="team_digest",
+                deliver_to="a team channel (example)",
+            )
+        )
+        - len(_memory_facts(changed, "team", "team_channel"))
+        - 2
+    )
+    standalone_len = len(build(changed, "team", "team_digest", None, event_channel="mcp"))
+    assert deep_len > standalone_len
+    # Fits standalone team_digest, but overflows deep + team_channel + team_digest.
+    size = MAX_PROMPT_CHARS - deep_len + 200
+    assert standalone_len + size < MAX_PROMPT_CHARS - 500
+    changed.rules = [
+        RuleFile(
+            name="oversized-brief",
+            profiles=["team_digest"],
+            body="x" * size,
+            path="rules/oversized-brief.md",
+        )
+    ]
+    with pytest.raises(WorkspaceError, match="oversized-brief.md"):
+        validate_workspace_prompts(changed)
+
+

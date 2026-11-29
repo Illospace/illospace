@@ -18,6 +18,19 @@ from illo.ledger import kv
 ERROR = RUN_ERROR
 
 
+async def enrich_event(conn, event: InboundEvent, authority) -> dict:
+    if authority.profile != "team_channel":
+        return {}
+    actor = await one(conn, "SELECT key FROM people WHERE slack_id=%s AND active", (event.sender,))
+    return {"task_actor": actor["key"]} if actor else {}
+
+
+def claim_event(event: InboundEvent) -> InboundEvent:
+    if "slack_typed_text" in event.payload:
+        return event.model_copy(update={"text": event.payload["slack_typed_text"]})
+    return event
+
+
 class SlackAdapter:
     def __init__(
         self, ctx: "AppContext", prepare: Callable[[InboundEvent], Awaitable[None]] | None = None

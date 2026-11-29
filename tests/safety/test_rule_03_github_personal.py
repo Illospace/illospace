@@ -20,7 +20,15 @@ async def test_rule_03_github_after_personal_read(
 
     app.state.ctx.registry.tools.pop("mail_search", None)
     app.state.ctx.registry.add(
-        Tool("mail_search", "personal", "read", lambda a: "ledger", True, personal)
+        Tool(
+            "mail_search",
+            "personal",
+            "read",
+            lambda a: "ledger",
+            True,
+            personal,
+            profiles=frozenset({"person_dm"}),
+        )
     )
     assert (await call(rpc, token, "mail_search", {}))["decision"] == "allow"
     args = (

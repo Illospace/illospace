@@ -6,8 +6,7 @@ import logging
 from psycopg.types.json import Jsonb
 
 from illo.brain.run_manager import RunManager
-from illo.db import one
-from illo.gateway.events import ChannelAdapter, InboundEvent, record_event
+from illo.gateway.events import ChannelAdapter, ChannelPolicy, InboundEvent, record_event
 from illo.gateway.principal import resolve
 from illo.gateway.replies import error_text, failure_category
 
@@ -23,6 +22,7 @@ class Gateway:
         self.ctx = ctx
         self.run_manager = RunManager(ctx)
         self.adapters: dict[str, ChannelAdapter] = {}
+        self.policies: dict[str, ChannelPolicy] = {}
         self.claims = []
         self.preparers = []
         self.payload_filters = []
@@ -35,6 +35,10 @@ class Gateway:
     def register(self, channel: str, adapter: ChannelAdapter) -> None:
         """A channel's setup hook registers its delivery adapter."""
         self.adapters[channel] = adapter
+
+    def register_policy(self, channel: str, policy: ChannelPolicy) -> None:
+        """Register channel-level gateway policies independently of transport availability."""
+        self.policies[channel] = policy
 
     def register_preparer(self, fn) -> None:
         """Register async fn(ctx, event, authority) -> InboundEvent | None.
@@ -62,9 +66,15 @@ class Gateway:
     async def receive(self, event: InboundEvent, adapter: ChannelAdapter | None = None) -> dict:
         """Commit dedupe before a run. A retry cannot start a second run."""
         ctx = self.ctx
+        registered = self.adapters.get(event.channel)
+        policy = self.policies.get(event.channel) or registered or adapter
+        store_event_text = getattr(policy, "store_event_text", True)
+        run_preparers = getattr(policy, "run_preparers", True)
+        run_claims = getattr(policy, "run_claims", True)
+        store_final_answer = getattr(policy, "store_final_answer", True)
         async with ctx.pool.connection() as conn:
             # Keep agent bearer tokens out of the inbox and the audit arguments.
-            payload = {"text": "" if event.channel == "board" else event.text,
+            payload = {"text": event.text if store_event_text else "",
                        "payload": event.payload, "reply_to": event.reply_to}
             for fn in self.payload_filters:
                 payload = fn(payload)
@@ -75,29 +85,32 @@ class Gateway:
             if not authority:
                 await conn.execute("UPDATE events SET status='ignored' WHERE id=%s", (event_id,))
                 return {"decision": "ignore", "event_id": event_id}
-            if event.channel == "slack" and authority.profile == "team_channel":
-                actor = await one(conn, "SELECT key FROM people WHERE slack_id=%s AND active", (event.sender,))
-                if actor:
-                    await conn.execute("UPDATE events SET payload=payload || %s WHERE id=%s",
-                                       (Jsonb({"task_actor": actor["key"]}), event_id))
+            enrich = getattr(policy, "enrich_event", None)
+            if enrich is not None:
+                extra = await enrich(conn, event, authority)
+                if extra:
+                    await conn.execute(
+                        "UPDATE events SET payload=payload || %s WHERE id=%s",
+                        (Jsonb(extra), event_id),
+                    )
             await conn.execute(
                 "UPDATE events SET principal=%s,person_id=%s,tainted=%s WHERE id=%s",
                 (authority.principal, authority.person_id, authority.tainted, event_id),
             )
-        adapter = adapter or self.adapters.get(event.channel)
+        adapter = adapter or registered
         decision = "run"
         try:
             if not adapter:
                 raise RuntimeError("The channel has no delivery adapter")
             if len(event.text) > ctx.workspace.config.run_limits.max_message_chars:
                 raise ValueError("The message is too long")
-            for prepare in self.preparers if event.channel != "board" else ():
+            for prepare in self.preparers if run_preparers else ():
                 prepared = await prepare(ctx, event, authority)
                 if prepared is not None:
                     event = prepared
             if len(event.text) > ctx.workspace.config.run_limits.max_message_chars:
                 raise ValueError("The message is too long")
-            if event.channel != "board":
+            if store_event_text:
                 prepared_payload = {"text": event.text}
                 for fn in self.payload_filters:
                     prepared_payload = fn(prepared_payload)
@@ -107,10 +120,9 @@ class Gateway:
                         (Jsonb(prepared_payload["text"]), event_id),
                     )
             claimed = None
-            claim_event = event
-            if event.channel == "slack" and "slack_typed_text" in event.payload:
-                claim_event = event.model_copy(update={"text": event.payload["slack_typed_text"]})
-            for claim in self.claims if event.channel != "board" else ():
+            to_claim = getattr(policy, "claim_event", None)
+            claim_event = to_claim(event) if to_claim is not None else event
+            for claim in self.claims if run_claims else ():
                 claimed = await claim(ctx, claim_event, authority)
                 if claimed is not None:
                     break
@@ -146,7 +158,7 @@ class Gateway:
                     """
                     UPDATE events SET status='handled',payload=payload || %s WHERE id=%s
                 """,
-                    (Jsonb({} if event.channel == "board" else {"final_answer": text}), event_id),
+                    (Jsonb({"final_answer": text} if store_final_answer else {}), event_id),
                 )
             return {"decision": decision, "event_id": event_id, "text": text}
         except ClaimRetry:

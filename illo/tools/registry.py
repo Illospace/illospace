@@ -105,6 +105,8 @@ class ToolContext:
     conn: Connection
     run: dict
     app: Any
+    defer_review: bool = False
+    review_decision: Decision | None = None
 
     @property
     def principal(self) -> str:
@@ -250,6 +252,8 @@ class Registry:
                     verdict = check(ctx.run, tool, validated)
                     if verdict.outcome != "deny" and tool.preflight:
                         extra = await tool.preflight(ctx, validated)
+                        if not isinstance(extra, Decision):
+                            return extra
                         if extra.outcome == "deny" or verdict.outcome == "allow":
                             verdict = extra
                 except Refusal as exc:
