@@ -143,7 +143,7 @@ async def prepare(ctx, blocks, *, store_refs=False, link_only=False):
     files = []
     for position, block in enumerate(blocks):
         image = block.get('image')
-        if image:
+        if image and 'upload' not in image:
             if 'url' in image:
                 if link_only or not ctx.workspace.config.pages.outside_images:
                     # Keep the write-time choice when the setting changes or files expire.
@@ -166,6 +166,9 @@ async def prepare(ctx, blocks, *, store_refs=False, link_only=False):
 
 
 _OWNER = '(task_id=%s OR ask_id=%s OR board_post_id=%s)'
+FILE_DATA = 'COALESCE(f.data, m.data)'
+FILE_SOURCE = ' FROM page_files f LEFT JOIN media_uploads m ON m.id=f.media_id'
+_FILE_POSITION = ' WHERE f.position=%s AND f.part=%s AND ' + _OWNER
 
 
 async def replace(conn, files, *, task_id=None, ask_id=None, board_post_id=None):
@@ -177,7 +180,7 @@ async def replace(conn, files, *, task_id=None, ask_id=None, board_post_id=None)
     if files:
         used = await one(conn, """SELECT COALESCE(sum(octet_length(data)),0) AS bytes,
             COALESCE(sum(octet_length(data)) FILTER (WHERE board_post_id IS NOT NULL),0) AS board_bytes
-            FROM page_files""")
+            FROM page_files WHERE data IS NOT NULL""")
         size = sum(len(data) for _, _, data in files)
         if used['bytes'] + size > STORE_BYTES or (
             board_post_id is not None and used['board_bytes'] + size > BOARD_STORE_BYTES
@@ -188,14 +191,21 @@ async def replace(conn, files, *, task_id=None, ask_id=None, board_post_id=None)
                 VALUES (%s,%s,%s,%s,%s,%s)""", (*owner, position, kind, data))
 
 
-async def positions(conn, *, task_id=None, ask_id=None, board_post_id=None):
-    return {row['position'] for row in await all_rows(conn, 'SELECT position FROM page_files WHERE ' + _OWNER,
-                                                     (task_id, ask_id, board_post_id))}
+async def file_positions(conn, *, task_id=None, ask_id=None):
+    rows = await all_rows(conn, 'SELECT position,part FROM page_files WHERE ' + _OWNER,
+                          (task_id, ask_id, None))
+    return ({row['position'] for row in rows if row['part'] == 0},
+            {row['position'] for row in rows if row['part'] == 1})
 
 
-async def read(conn, position, *, task_id=None, ask_id=None, board_post_id=None):
-    return await one(conn, 'SELECT data,media_type FROM page_files WHERE position=%s AND ' + _OWNER,
-                     (position, task_id, ask_id, board_post_id))
+async def file_info(conn, position, *, part, task_id=None, ask_id=None, board_post_id=None):
+    return await one(conn, f'SELECT f.id,f.media_type,octet_length({FILE_DATA}) AS size' + FILE_SOURCE + _FILE_POSITION,
+                     (position, part, task_id, ask_id, board_post_id))
+
+
+async def read(conn, position, *, part=0, task_id=None, ask_id=None, board_post_id=None):
+    return await one(conn, f'SELECT {FILE_DATA} AS data,f.media_type' + FILE_SOURCE + _FILE_POSITION,
+                     (position, part, task_id, ask_id, board_post_id))
 
 
 async def cleanup(ctx):

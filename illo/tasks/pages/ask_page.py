@@ -14,6 +14,7 @@ from illo.ledger import ask_workflow as ledger
 from illo.ledger import audit
 from illo.ledger import board as board_ledger
 from illo.tasks.pages import markdown, outside, render, signin
+from illo.tasks.pages.files import file_response
 from illo.tasks.pages.links import safe_link
 
 
@@ -107,9 +108,10 @@ def request_intro(row, data, person, *, board=False):
 
 async def request_blocks(ctx, conn, row, person):
     body = ''
-    files = await outside.positions(conn, ask_id=row['id'])
+    files, posters = await outside.file_positions(conn, ask_id=row['id'])
     for position, block in enumerate(row.get('blocks', [])):
-        body += await render.block_html(ctx, f"/web/a/{row['id']}/file", position, block, person, files=files, repo_images=False)
+        body += await render.block_html(ctx, f"/web/a/{row['id']}/file", position, block, person,
+                                        files=files, posters=posters, repo_images=False)
     return body
 
 
@@ -200,7 +202,7 @@ async def page(ctx, conn, row, person, token, *, message=''):
 
 
 async def route(ctx, request, ask_id, *, file_position=None):
-    from illo.tasks.pages.web import file_response, form_data, html, missing, origin_ok, redirect
+    from illo.tasks.pages.web import form_data, html, missing, origin_ok, redirect
 
     token = request.cookies.get(signin.SESSION_COOKIE, '')
     async with ctx.pool.connection() as conn:
@@ -216,8 +218,8 @@ async def route(ctx, request, ask_id, *, file_position=None):
         if not row:
             return missing('The request was not found.')
         if file_position is not None:
-            file = await outside.read(conn, file_position, ask_id=ask_id)
-            return file_response(file['data'], file['media_type']) if file else missing('The request was not found.')
+            return (await file_response(conn, request, file_position, ask_id=ask_id)
+                    or missing('The request was not found.'))
         if request.method == 'GET':
             return html(await page(ctx, conn, row, person, token))
         if person['id'] != row['owner_person_id']:

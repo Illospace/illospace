@@ -150,7 +150,7 @@ async def _candidates(conn, workspace, thread, author, people, posts, now, *, de
 
 
 def has_picture(post):
-    return any(block["kind"] == "image" or block.get("image") for block in post["blocks"])
+    return any(block["kind"] in {"image", "video"} or block.get("image") for block in post["blocks"])
 
 
 def _encode(packet, limit):

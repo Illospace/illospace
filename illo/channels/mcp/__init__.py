@@ -19,7 +19,7 @@ from illo.ledger import mcp as ledger
 from illo.tools.registry import Tool, schema_reason
 from illo.workspace import agent_acts_for_owner
 
-from . import asks, board, lanes, reads, schemas, submissions, tasks
+from . import asks, board, lanes, media, reads, schemas, submissions, tasks
 
 log = logging.getLogger(__name__)
 
@@ -37,11 +37,13 @@ COLLECTOR_TOOLS = frozenset(
     }
 )
 OWNER_AGENT_TOOLS = frozenset({"ask_answer", "ask_reassign"})
+PAGE_TOOLS = frozenset({"task_page", media.NAME})
 AGENT_TOOLS = (
     COLLECTOR_TOOLS
     | {"illo_submit", "illo_read", "illo_get_result"}
     | OWNER_AGENT_TOOLS
     | tasks.NAMES
+    | PAGE_TOOLS
 )
 
 
@@ -53,7 +55,7 @@ def allowed_tools(
     acts_for_owner: bool = True,
 ) -> frozenset[str]:
     if token["scopes"] == ["agent"]:
-        names = AGENT_TOOLS if pages_enabled else AGENT_TOOLS - {"task_page"}
+        names = AGENT_TOOLS if pages_enabled else AGENT_TOOLS - PAGE_TOOLS
         if not acts_for_owner:
             names = names - OWNER_AGENT_TOOLS
         return names | board.NAMES if board_enabled else names
@@ -119,8 +121,9 @@ TOOLS = {
             schemas.AskCreate,
             asks.create,
             "write_internal",
-            'Ask one person (`owner`) or several people (`owners`, up to 20) for a decision, action, review, or confirmation that belongs to them, for example: money, a team rule, policy sign-off, the scope of work, a step that nobody can undo, or a text that people outside the team see. Make the small choices inside the agreed work yourself, and list them under "Choices I made for you" where you report the work. Do not invent a missing process: follow the list instructions, and ask when a fact or a decision is missing. Ask one short question with two to five `options` (each an `id` and a `label`); `recommended` must be one of the ids. The person sees the question, the page, and the options, and nothing else: name no ID that a person cannot open. Put what the person must read, copy, or look at in `blocks`, with the block kinds of `task_page`: the words to send as a `preview` block (up to 20,000 characters), a picture as an `image` block with `{"url": "https://..."}`, facts with their sources as a `checks` block. Do not send the person to a page outside Illo for content that fits in blocks. Put the other material in `proof`: `text` (your words), `links`, and other named entries. A value `saved:<number>` shows that saved item to the person; pass `share_saved: true` to publish your own private saved item to the team so recipients can read it. `owner` (or each entry in `owners`) is a person key, email, GitHub login, or Slack id; omitting both defaults to the token\'s person. Each person gets a card, or a standing rule of theirs answers; poll `ask_pull` or inspect status anytime with `ask_list`. A repeated `source_ref` returns the first ask.',
+            'Ask one person (`owner`) or several people (`owners`, up to 20) for a decision, action, review, or confirmation that belongs to them, for example: money, a team rule, policy sign-off, the scope of work, a step that nobody can undo, or a text that people outside the team see. Make the small choices inside the agreed work yourself, and list them under "Choices I made for you" where you report the work. Do not invent a missing process: follow the list instructions, and ask when a fact or a decision is missing. Ask one short question with two to five `options` (each an `id` and a `label`); `recommended` must be one of the ids. The person sees the question, the page, and the options, and nothing else: name no ID that a person cannot open. Put what the person must read, copy, or look at in `blocks`, with the block kinds of `task_page`: the words to send as a `preview` block (up to 20,000 characters), a picture as an `image` block with `{"url": "https://..."}`, facts with their sources as a `checks` block. Use `media_upload` to attach an image or video to a single-owner ask. Reuse a media ID from any agent token of the same person. Do not send the person to a page outside Illo for content that fits in blocks. Put the other material in `proof`: `text` (your words), `links`, and other named entries. A value `saved:<number>` shows that saved item to the person; pass `share_saved: true` to publish your own private saved item to the team so recipients can read it. `owner` (or each entry in `owners`) is a person key, email, GitHub login, or Slack id; omitting both defaults to the token\'s person. Each person gets a card, or a standing rule of theirs answers; poll `ask_pull` or inspect status anytime with `ask_list`. A repeated `source_ref` returns the first ask.',
         ),
+        agent_tool(media.NAME, media.Create, media.create, "write_internal", media.DESCRIPTION),
         agent_tool(
             "ask_list",
             schemas.AskList,
@@ -267,7 +270,7 @@ async def dispatch(ctx: ClientContext, body) -> tuple[Response, str, dict, str, 
         if not tool:
             return _error(request_id, -32602, "Unknown tool"), name, args, "deny", "Unknown tool"
         try:
-            if name == "task_page" and not config.pages.enabled:
+            if name in PAGE_TOOLS and not config.pages.enabled:
                 raise ValueError("Task pages are off.")
             if name not in allowed:
                 raise ValueError("The token scope does not allow this tool")

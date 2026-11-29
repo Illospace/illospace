@@ -257,7 +257,8 @@ def test_image_url_schema(url):
 
 async def test_migration_is_repeatable(ctx):
     migration = Path('illo/migrations/1804_ask_blocks.sql').read_text()
-    async with ctx.pool.connection() as conn:
+    # Keep the old indexes out of the shared test schema after this check.
+    async with ctx.pool.connection() as conn, conn.transaction(force_rollback=True):
         await conn.execute(migration)
         await conn.execute(migration)
         row = await one(conn, "SELECT column_default,is_nullable FROM information_schema.columns WHERE table_name='asks' AND column_name='blocks'")

@@ -190,6 +190,7 @@ connect:
 Use HTTPS. Do not include credentials, a query, or a fragment.
 Expose `/oauth/` and `/list` when those features are used.
 For task pages, also expose `/t/` and `/web/`. Prefer the team’s private network.
+For uploads, forward `PUT /api/media/` on the same origin as `/api/mcp`.
 Keep the brain, `/brain/mcp`, Postgres, and the admin routes private.
 A reverse proxy can forward these paths to the local Illo service.
 For example, use these Nginx locations inside your HTTPS server block:
@@ -207,9 +208,14 @@ location = /web/signin {
     proxy_pass http://127.0.0.1:8484;
     access_log off;
 }
+location /api/media/ {
+    proxy_pass http://127.0.0.1:8484;
+    client_max_body_size 8m;
+    access_log off;
+}
 ```
 
-Keep the sign-in query, the list key, and the key of a page sign-in link out of all proxy logs.
+Keep sign-in queries, list keys, and upload paths out of all proxy logs.
 Google and MCP OAuth sign-in then complete in the same browser after one click on the DM link.
 The MCP callback address is `https://illo.example.com/oauth/mcp/callback`.
 The task list uses the same base address.

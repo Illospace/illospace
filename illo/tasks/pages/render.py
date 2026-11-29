@@ -28,7 +28,7 @@ HEADERS = {
     "Referrer-Policy": "same-origin",
     "X-Robots-Tag": "noindex",
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-src 'self'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; media-src 'self'; form-action 'self'; base-uri 'none'; frame-src 'self'; frame-ancestors 'none'",
 }
 
 
@@ -84,11 +84,20 @@ def form(task_id, csrf, stamp, action, label, *, reason=False, board=False):
             + f'<button class="btn go">{e(label)}</button></form>')
 
 
-async def block_html(ctx, file_base, position, block, person, *, files=(), repo_images=True):
+async def block_html(ctx, file_base, position, block, person, *, files=(), posters=(), repo_images=True):
     kind = block['kind']
     heading = '<h2>' + e(block['title']) + '</h2>' if block.get('title') else ''
     image = ''
     available = position in files
+    if kind == 'video':
+        source = f'{e(file_base)}/{position}'
+        description = e(block['description'])
+        poster = f' poster="{source}?part=poster"' if position in posters else ''
+        player = (f'<video controls preload="metadata" playsinline src="{source}"{poster} '
+                  f'aria-label="{description}"></video>' if available else
+                  '<div class="missing">The video is not available.</div>')
+        return ('<figure class="block video">' + heading + player
+                + '<figcaption>' + description + '</figcaption></figure>')
     picture = block.get('image')
     if not available and picture:
         if 'url' in picture and block.get('image_link'):
@@ -99,7 +108,7 @@ async def block_html(ctx, file_base, position, block, person, *, files=(), repo_
             if not name.startswith('Picture: '):
                 name = 'Picture: ' + unquote(urlsplit(address).path.rsplit('/', 1)[-1])
             image = markdown.link(address, name)
-        elif 'url' not in picture and repo_images:
+        elif 'repo' in picture and repo_images:
             try:
                 await images.read(ctx, picture, data=False)
                 available = True
@@ -202,8 +211,8 @@ async def task_actions(ctx, conn, row, person, csrf, stamp, *, failed=None, boar
 async def page_blocks(ctx, conn, task_id, stored, person):
     if not stored:
         return ''
-    files = await outside.positions(conn, task_id=task_id)
-    return ''.join([await block_html(ctx, f'/t/{task_id}/file', position, block, person, files=files)
+    files, posters = await outside.file_positions(conn, task_id=task_id)
+    return ''.join([await block_html(ctx, f'/t/{task_id}/file', position, block, person, files=files, posters=posters)
                     for position, block in enumerate(stored['blocks'])])
 
 
