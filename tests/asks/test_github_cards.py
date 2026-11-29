@@ -74,6 +74,7 @@ def test_expanded_comment_cannot_hide_unreviewed_text():
 ])
 async def test_old_card_digest_keeps_approval_path(app, rpc, rpc_token, github_client, slack_client, kind, extra, verb):
     issue = await github_client.create_issue(REPO, "Original issue", "Body")
+    github_client.repositories[REPO] = {"private": False}
     _, token = rpc_token
     result = await call(rpc, token, kind, {"repo": REPO, "number": issue["number"], **extra})
     assert result["decision"] == "draft"

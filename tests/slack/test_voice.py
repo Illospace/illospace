@@ -326,13 +326,13 @@ async def test_openai_voice_answer_reaches_ask_before_brain(
     assert row["answer_text"] == VOICE_TEXT
 
 
-async def test_tainted_thread_prevents_download(intake, message, voice, slack_client):
+async def test_teammate_voice_clip_works_in_outside_thread(intake, message, voice, slack_client):
     slack_client.messages = {
         "outside": {"user": "U_UNKNOWN", "text": "Outside data", "ts": "1699999999.000001"}
     }
     result = await intake.receive(clip_message(message, thread_ts="1"))
-    assert result["text"] == CLIP_ERROR
-    assert not voice["requests"]
+    assert result["decision"] == "run"
+    assert len(voice["requests"]) == 2
 
 
 async def test_tainted_authority_cannot_download(app, voice):
@@ -507,7 +507,7 @@ async def test_multiple_clips_record_each_transcription(intake, message, voice, 
 
 
 @pytest.mark.parametrize("team", ["T_ACME", "T_OUTSIDE"])
-async def test_thread_workspace_is_verified(intake, message, voice, slack_client, team):
+async def test_thread_workspace_does_not_block_verified_teammate(intake, message, voice, slack_client, team):
     slack_client.messages = {
         "prior": {
             "user": "U_ACME_BEN",
@@ -517,9 +517,5 @@ async def test_thread_workspace_is_verified(intake, message, voice, slack_client
         }
     }
     result = await intake.receive(clip_message(message, thread_ts="1699999999.000001"))
-    if team == "T_ACME":
-        assert result["decision"] == "run"
-        assert len(voice["requests"]) == 2
-    else:
-        assert result["text"] == CLIP_ERROR
-        assert not voice["requests"]
+    assert result["decision"] == "run"
+    assert len(voice["requests"]) == 2

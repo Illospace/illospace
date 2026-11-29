@@ -104,7 +104,7 @@ async def test_question_and_thread_reply_add_context(app, slack_client):
         row = await tasks.get(conn, row["id"], viewer=ADA)
         assert row["waits_for"] == "agent:build"
         assert len(await all_rows(conn, "SELECT * FROM task_events WHERE task_id=%s AND actor='person:ada' AND kind='message'", (row["id"],))) == 1
-    event.payload["contains_outside_text"] = True
+    event.payload["bot"] = True
     assert await surface.context(ctx, event) is None
 
 

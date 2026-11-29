@@ -59,9 +59,7 @@ async def resolve(conn, event, workspace) -> Authority | None:
         return Authority("team", "tainted" if tainted else "team_channel", tainted=tainted)
     if event.channel == "email":
         person = await people.by_email(conn, event.sender)
-        tainted = not person or bool(
-            event.payload.get("forwarded") or event.payload.get("contains_outside_text")
-        )
+        tainted = not person
         return Authority(
             f"person:{person['key']}" if person else "outsider",
             "tainted" if tainted else "person_dm",

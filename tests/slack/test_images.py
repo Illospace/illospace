@@ -291,7 +291,7 @@ async def test_slack_uses_resolved_provider_image_capability(
         ("outsider", "slack", {}),
         ("person_dm", "routine", {}),
         ("person_dm", "digest", {}),
-        ("team_channel", "slack", {"contains_outside_text": True}),
+        ("team_channel", "slack", {"bot": True}),
         ("team_channel", "slack", {"channel_class": "members", "mentioned": False}),
     ],
 )

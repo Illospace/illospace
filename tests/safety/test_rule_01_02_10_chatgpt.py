@@ -138,7 +138,7 @@ async def test_rule_02_signin_not_claimed_in_team_or_tainted_dm(
     url = chatgpt.REDIRECT_URI + "?state=fake-state&code=fake-secret-code"
     for changes in (
         {"kind": "message", "payload": {"channel_id": "C_ACME_TEAM", "mentioned": True}},
-        {"payload": {"contains_outside_text": True}},
+        {"payload": {"bot": True}},
     ):
         result = await replay(text=url, **changes)
         assert result["decision"] != "claimed"

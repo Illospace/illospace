@@ -93,7 +93,7 @@ def test_registry_rejects_duplicate_or_destructive_tool():
         registry.add(Tool("delete_everything", "bad", "delete", lambda a: "ledger", False, handler))
 
 
-@pytest.mark.parametrize("profile", ["team_channel", "routine", "tainted"])
+@pytest.mark.parametrize("profile", ["routine", "tainted"])
 def test_run_without_a_person_has_no_draft_only_tools(profile):
     registry = Registry()
     registry.discover()
@@ -102,11 +102,12 @@ def test_run_without_a_person_has_no_draft_only_tools(profile):
     assert not {"github_assign_issue", "github_comment_issue"} & {t["name"] for t in listed}
 
 
-@pytest.mark.parametrize("profile", ["person_dm", "agent_request"])
+@pytest.mark.parametrize("profile", ["person_dm", "agent_request", "team_channel"])
 def test_person_run_keeps_assignment_and_comment_tools(profile):
     registry = Registry()
     registry.discover()
-    assert {"github_assign_issue", "github_comment_issue"} <= {t["name"] for t in registry.list_tools(authority(profile=profile))}
+    run = authority(principal="team", person_id=None, profile=profile) if profile == "team_channel" else authority(profile=profile)
+    assert {"github_assign_issue", "github_comment_issue"} <= {t["name"] for t in registry.list_tools(run)}
 
 
 async def test_google_tools_require_the_run_persons_grant(conn, workspace, ada, ben):

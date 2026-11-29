@@ -100,7 +100,6 @@ async def for_run(ctx, event, authority, shows_images: bool):
         and not any(
             event.payload.get(k)
             for k in (
-                "contains_outside_text",
                 "bot",
                 "bot_id",
                 "webhook",

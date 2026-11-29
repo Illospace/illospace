@@ -222,7 +222,7 @@ async def test_correct_list_keeps_the_rest_and_refuses_a_bot(memory_ctx, call):
     assert memory_ctx.slack_client.calls[-1]["text"] == "Only Ben or an owner can change this."
     await click(memory_ctx, row, "correct", person="ben")
     assert await correct(memory_ctx, row, "Bot.", person="ben", bot=True) is None
-    assert await correct(memory_ctx, row, "Outside.", person="ben", contains_outside_text=True) is None
+    assert await correct(memory_ctx, row, "Outside.", person="ben", outside_workspace=True) is None
     text = await correct(memory_ctx, row, "Ben keeps proof links.", person="ben")
     assert "the list `bugs`" in text and "`list_save`" in text
     # A reply never replaces the list text by itself.

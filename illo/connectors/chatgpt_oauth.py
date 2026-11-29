@@ -26,7 +26,7 @@ def binding(event):
 
 def is_dm(event, authority):
     return oauth.person_dm(event, authority) and not any(
-        event.payload.get(k) for k in ("bot", "bot_id", "webhook", "form", "contains_outside_text")
+        event.payload.get(k) for k in ("bot", "bot_id", "webhook", "form")
     )
 
 

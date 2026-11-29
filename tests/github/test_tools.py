@@ -74,9 +74,14 @@ async def test_read_assign_comment_and_claim(rpc, rpc_token, github_client):
         ("github_assign_issue", {"repo": REPO, "number": number, "assignee": "ada"}),
         ("github_comment_issue", {"repo": REPO, "number": number, "body": "A team comment."}),
     ]:
-        assert (await call(rpc, token, name, args))["decision"] == (
-            "draft" if name in {"github_assign_issue", "github_comment_issue"} else "allow"
-        )
+        assert (await call(rpc, token, name, args))["decision"] == "allow"
+    github_client.repositories[REPO] = {"private": False}
+    for name, args in [
+        ("github_assign_issue", {"repo": REPO, "number": number, "assignee": "ada"}),
+        ("github_comment_issue", {"repo": REPO, "number": number, "body": "A public comment."}),
+    ]:
+        assert (await call(rpc, token, name, args))["decision"] == "draft"
+    github_client.repositories[REPO] = {"private": True}
     assert (await call(rpc, token, "claims_take", {"key": "alert:1", "note": "Handle the alert"}))[
         "result"
     ] is True

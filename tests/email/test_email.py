@@ -77,7 +77,7 @@ async def test_forward_separates_request_from_data(conn, workspace, quote):
     assert event.text.endswith("\n</outside_data>")
     assert event.payload["contains_outside_text"]
     authority = await resolve(conn, event, workspace)
-    assert authority.principal == "person:ada" and authority.tainted
+    assert authority.principal == "person:ada" and authority.profile == "person_dm" and not authority.tainted
 
 
 def test_html_only_and_attachment_metadata():

@@ -3,14 +3,20 @@
 from illo.db import one
 
 
-async def run_person_id(ctx):
-    if ctx.run["profile"] == "team_channel":
+async def run_actor_id(conn, run):
+    if not run:
+        return None
+    if run.get("profile") == "team_channel":
         person = await one(
-            ctx.conn,
+            conn,
             """SELECT p.id FROM people p JOIN events e
             ON p.key=e.payload->>'task_actor' JOIN runs r ON r.event_id=e.id
             WHERE r.id=%s AND p.active""",
-            (ctx.run["id"],),
+            (run["id"],),
         )
         return person["id"] if person else None
-    return ctx.run.get("person_id")
+    return run.get("person_id")
+
+
+async def run_person_id(ctx):
+    return await run_actor_id(ctx.conn, ctx.run)

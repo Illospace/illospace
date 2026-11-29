@@ -77,14 +77,9 @@ class SlackAdapter:
         outside_draft = None
         async with self.ctx.pool.connection() as conn:
             row = await one(
-                conn, "SELECT id, tainted FROM events WHERE channel='slack' AND external_id=%s",
+                conn, "SELECT id FROM events WHERE channel='slack' AND external_id=%s",
                 (event.external_id,),
             )
-            tainted = bool(row and row["tainted"])
-            if tainted and (event.reply_to or ts):
-                await kv.set(
-                    conn, f"slack:thread-tainted:{channel}:{event.reply_to or ts}", True
-                )
             if row and event.kind != "dm" and event.payload.get("channel_class") != "members":
                 outside_draft = await one(
                     conn,
@@ -127,11 +122,6 @@ class SlackAdapter:
                     unfurl_media=False,
                 )
                 ts = sent["ts"]
-                if tainted:
-                    async with self.ctx.pool.connection() as conn:
-                        await kv.set(
-                            conn, f"slack:thread-tainted:{channel}:{event.reply_to or ts}", True
-                        )
             if outside_draft and channel_blocks and ts:
                 async with self.ctx.pool.connection() as conn:
                     locked = await one(

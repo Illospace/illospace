@@ -133,8 +133,6 @@ async def manual(ctx, event, authority):
     personal = phrase in {"run my scout", "run my scout now"}
     if not personal and phrase not in {"run the scout", "run the scout now"}:
         return None
-    if event.payload.get("contains_outside_text"):
-        return None
     async with ctx.pool.connection() as conn:
         person = await people.by_slack_id(conn, event.sender)
         if not person:

@@ -327,8 +327,10 @@ async def perform_draft(ctx, draft: dict) -> dict:
     if draft["kind"] != tool.name or draft["content"].get("tool") != tool.name:
         raise ValueError("The draft does not contain a connector call")
     async with ctx.pool.connection() as conn:
+        from illo.tools._person import run_actor_id
+
         run = await runs.get(conn, draft["run_id"])
-        if not run or run["person_id"] != draft["approver_person_id"]:
+        if not run or await run_actor_id(conn, run) != draft["approver_person_id"]:
             raise ValueError("The draft approver is not the requester")
         tc = ToolContext(conn, run, ctx)
         if resolve(tc, args).destination(args) != draft["destination"]:
