@@ -30,7 +30,6 @@ ALLOWED_SLACK_SENDERS = {
     "illo/asks/actions.py",
     "illo/asks/relay.py",
     "illo/memory/buttons.py",
-    "illo/notes/__init__.py",
     # Gated legacy fallback senders (suppressed whenever board coordinator is active)
     "illo/asks/service.py",
     "illo/channels/slack/tasks.py",
