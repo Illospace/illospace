@@ -40,6 +40,13 @@ class DeepContext:
     personal_read: bool = False
 
 
+@dataclass(frozen=True)
+class ReviewResult:
+    ok: bool
+    text: str = ""
+    reason: str = ""
+
+
 async def _setup_deep(ctx, deep: DeepContext) -> None:
     from illo.deep.ports import refresh_repos
 
@@ -69,6 +76,10 @@ class RunManager:
         self.ctx = ctx
         self.capacity = asyncio.Condition()
         self.active = 0
+        # Separate bounded gate for quarantined child reviews so a parent run holding
+        # the last main slot cannot deadlock waiting for its own review.
+        self.review_capacity = asyncio.Condition()
+        self.review_active = 0
 
     async def start_run(self, event, authority, event_id: int | None, on_event=None, *,
                         deep: DeepContext | None = None) -> str:
@@ -78,6 +89,140 @@ class RunManager:
     async def smoke(self, event, authority, route: Route, check, on_event) -> None:
         """The operator CLI supplies the test route. Use the normal run lifecycle."""
         await self._run(event, authority, None, on_event, route=route, smoke=check)
+
+    async def run_quarantined_review(
+        self,
+        *,
+        principal: str,
+        person_id: int | None,
+        route_kind: str,
+        system_prompt: str,
+        user_message: str,
+        timeout_s: float = 20.0,
+        max_output_tokens: int = 200,
+    ) -> ReviewResult:
+        """Run a zero-tool quarantined review through RunManager with redaction, auth retry, and honest status."""
+        ctx = self.ctx
+        brain = getattr(ctx, "brain_client", None)
+        if brain is None:
+            return ReviewResult(False, reason="Auto-review unavailable; approval needed")
+        limit = max(2, ctx.workspace.config.run_limits.max_concurrent)
+        async with self.review_capacity:
+            await self.review_capacity.wait_for(lambda: self.review_active < limit)
+            self.review_active += 1
+        try:
+            route = resolve_route(ctx.workspace, route_kind)
+            authority = Authority(principal, route_kind, person_id, tainted=False)
+            try:
+                payer = await select_payer(ctx, route, authority, notify=False)
+            except Exception:
+                return ReviewResult(False, reason="Auto-review unavailable; approval needed")
+            if payer is None:
+                return ReviewResult(False, reason="Auto-review unavailable; approval needed")
+
+            review_run_id = None
+            status, error, usage, final_text = "failed", None, {}, ""
+            usage_payer, auth = payer, payer.auth
+            try:
+                async with ctx.pool.connection() as review_conn:
+                    review_run = await runs.create(
+                        review_conn,
+                        principal=principal,
+                        person_id=person_id,
+                        profile="comms_review",
+                        tainted=False,
+                        route=route.kind,
+                        provider=payer.provider,
+                        model=route.model,
+                        tool_limit=1,
+                        event_id=None,
+                    )
+                    review_run_id = review_run["id"]
+                    token = await runs.mint_token(review_conn, review_run_id, int(timeout_s) + 10)
+
+                request = RunRequest(
+                    run_id=review_run_id,
+                    system_prompt=system_prompt,
+                    user_message=user_message,
+                    mcp_url=f"{ctx.config.public_url.rstrip('/')}/brain/mcp",
+                    mcp_token=token,
+                    model=route.model,
+                    effort=route.effort,
+                    max_tool_calls=1,
+                    timeout_s=timeout_s,
+                    max_output_tokens=max_output_tokens,
+                    **payer.request(),
+                )
+
+                async with asyncio.timeout(timeout_s + 2):
+                    for attempt in range(2):
+                        retry = False
+                        async with aclosing(brain.run(request)) as stream:
+                            async for item in stream:
+                                item = safe_event(item, auth)
+                                if item.type == "payer" and payer.fallback:
+                                    usage_payer = Payer("api_key", payer.fallback)
+                                    continue
+                                if (
+                                    item.type == "error"
+                                    and item.category == "auth"
+                                    and auth.kind == "chatgpt"
+                                    and attempt == 0
+                                ):
+                                    fresh = await select_payer(
+                                        ctx,
+                                        route,
+                                        authority,
+                                        force=True,
+                                        rejected_token=auth.access_token.get_secret_value(),
+                                        notify=False,
+                                    )
+                                    if fresh is not None:
+                                        payer = usage_payer = fresh
+                                        auth = fresh.auth
+                                        request = request.model_copy(update=payer.request())
+                                        retry = True
+                                        break
+                                if item.type == "error":
+                                    usage = {**usage, **item.usage}
+                                    status = "timeout" if item.category == "timeout" else "failed"
+                                    error = item.failure_reason()
+                                    return ReviewResult(False, reason="Auto-review failed; approval needed")
+                                if item.type == "final":
+                                    usage.update(item.usage)
+                                    final_text = item.text or ""
+                                    status = "completed"
+                                    break
+                        if not retry:
+                            break
+                if status != "completed":
+                    error = "The quarantined review ended without a final answer"
+                    return ReviewResult(False, reason="Auto-review failed; approval needed")
+                return ReviewResult(True, text=final_text)
+            except (TimeoutError, httpx.TimeoutException):
+                status, error = "timeout", "The quarantined review reached its time limit"
+                return ReviewResult(False, reason="Auto-review unavailable; approval needed")
+            except Exception:
+                status, error = "failed", "The quarantined review failed"
+                return ReviewResult(False, reason="Auto-review unavailable; approval needed")
+            finally:
+                if review_run_id is not None:
+                    try:
+                        provider_info = getattr(ctx, "providers", {}).get(payer.provider)
+                        if provider_info and provider_info.get("wire") == "responses":
+                            usage = {k: v for k, v in usage.items() if k != "credential_person"} | usage_payer.usage()
+                        async with ctx.pool.connection() as review_conn:
+                            await review_conn.execute(
+                                "UPDATE runs SET provider=%s,payer=%s,payer_person_id=%s WHERE id=%s",
+                                (payer.provider, payer.kind, payer.person_id, review_run_id),
+                            )
+                            await runs.finish(review_conn, review_run_id, status, usage=usage, error=error)
+                    except Exception:
+                        pass
+        finally:
+            async with self.review_capacity:
+                self.review_active -= 1
+                self.review_capacity.notify_all()
 
     async def _run(self, event, authority, event_id, on_event, *,
                    route: Route | None = None, deep=None, smoke=None):

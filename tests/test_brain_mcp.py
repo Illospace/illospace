@@ -19,7 +19,13 @@ async def test_sdk_result_has_one_payload_and_caps_private_text(app, rpc, rpc_to
         return Compact(text, private=True)
 
     app.state.ctx.registry.tools["people_list"] = Tool(
-        "people_list", "people", "read", lambda a: "ledger", False, huge
+        "people_list",
+        "people",
+        "read",
+        lambda a: "ledger",
+        False,
+        huge,
+        profiles=frozenset({"person_dm"}),
     )
     run, token = rpc_token
     envelope = (await rpc(token, "tools/call", {"name": "people_list"})).json()["result"]
@@ -134,7 +140,13 @@ async def test_tool_failure_rolls_back_but_keeps_audit(app, rpc, rpc_token):
         raise RuntimeError("Sensitive error details")
 
     app.state.ctx.registry.tools["people_list"] = Tool(
-        "people_list", "people", "read", lambda a: "ledger", False, fail
+        "people_list",
+        "people",
+        "read",
+        lambda a: "ledger",
+        False,
+        fail,
+        profiles=frozenset({"person_dm"}),
     )
     response = await rpc(token, "tools/call", {"name": "people_list"})
     assert "Sensitive" not in response.text
@@ -202,7 +214,13 @@ async def test_broken_destination_is_denied_and_audited(app, rpc, rpc_token):
         raise ValueError("Private details")
 
     app.state.ctx.registry.tools["rules_remove_mine"] = Tool(
-        "rules_remove_mine", "rules", "write_internal", broken, False, handler
+        "rules_remove_mine",
+        "rules",
+        "write_internal",
+        broken,
+        False,
+        handler,
+        profiles=frozenset({"person_dm"}),
     )
     response = await rpc(token, "tools/call", {"name": "rules_remove_mine"})
     assert response.json()["result"]["isError"]

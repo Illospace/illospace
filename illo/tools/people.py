@@ -32,6 +32,9 @@ DESCRIPTIONS = {
 }
 
 
+READ_PROFILES = frozenset({"person_dm", "team_channel", "routine", "agent_request", "board_coordinator"})
+
+
 def register(registry) -> None:
     """Register the real people handlers."""
     for name, handler, arguments in (
@@ -48,5 +51,6 @@ def register(registry) -> None:
                 handler,
                 DESCRIPTIONS[name],
                 arguments,
+                profiles=READ_PROFILES,
             )
         )

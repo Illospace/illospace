@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from illo.brain.profiles import NON_SLACK_DEEP_KINDS, PROFILES
 from illo.ledger import asks
 from illo.workspace import WorkspaceError
 
@@ -17,7 +18,6 @@ BASE_PROMPT = (HERE / "base_prompt.md").read_text().strip()
 PROFILE_TEXTS = {p.stem: p.read_text().strip() for p in sorted((HERE / "prompts").glob("*.md"))}
 
 SLACK_FORMAT = (HERE / "slack_format.md").read_text().strip()
-SLACK_KEYS = {"person_dm", "team_channel", "routine"}
 
 MAX_PROMPT_CHARS = 60_000
 # Allow for changing dates and the count of open asks after a workspace loads.
@@ -55,26 +55,34 @@ def build(
     _fact_reserve: int = 0,
     brief_channel: str | None = None,
     deliver_to: str | None = None,
+    deep_kind: str | None = None,
 ) -> str:
     """Return base text, profile text, run facts, matching rules, and the skill list."""
     key = prompt_profile(principal, profile, event_channel)
-    if key == "board_coordinator":
-        text = PROFILE_TEXTS[key]
-        rules = [r for r in workspace.matching_rules(principal, key, channel_id) if key in r.profiles]
-        for rule in rules:
-            text += f"\n\n### {rule.name}\n{rule.body}"
-            if len(text) > MAX_PROMPT_CHARS:
-                raise WorkspaceError(
-                    f"{workspace.root / rule.path}: the system prompt exceeds {MAX_PROMPT_CHARS:,} characters"
-                )
+    spec = PROFILES.get(key)
+    if spec and spec.standalone_prompt:
+        text = PROFILE_TEXTS[spec.prompt_file]
+        if spec.rules_mode == "profile_only":
+            rules = [r for r in workspace.matching_rules(principal, key, channel_id) if key in r.profiles]
+            for rule in rules:
+                text += f"\n\n### {rule.name}\n{rule.body}"
+                if len(text) > MAX_PROMPT_CHARS:
+                    raise WorkspaceError(
+                        f"{workspace.root / rule.path}: the system prompt exceeds {MAX_PROMPT_CHARS:,} characters"
+                    )
         return text
     deep = event_channel == "deep"
-    parts = [BASE_PROMPT, PROFILE_TEXTS.get("deep" if deep else key, "")]
+    parts = [BASE_PROMPT, PROFILE_TEXTS.get("deep" if deep else (spec.prompt_file if spec else key), "")]
     if deep and brief_channel:
         parts.append(PROFILE_TEXTS[brief_channel])
-    if key in SLACK_KEYS:
+    if (
+        spec
+        and spec.slack_format
+        and event_channel != "email"
+        and not (deep and deep_kind in NON_SLACK_DEEP_KINDS)
+    ):
         parts.append(SLACK_FORMAT)
-    parts.append(_facts(workspace, principal, key, channel_id, now, event_channel, open_asks))
+    parts.append(_facts(workspace, principal, key, channel_id, now, event_channel, open_asks, spec))
     if deep and brief_channel == "team_digest" and workspace.config.language:
         parts[-1] += "\n• Language: " + workspace.config.language
     if deep and deliver_to is None:
@@ -95,17 +103,19 @@ def build(
     rules = workspace.matching_rules(principal, key, channel_id)
     if deep and brief_channel:
         rules += [r for r in workspace.matching_rules(principal, brief_channel, channel_id) if r not in rules]
-    if key in {"digest", "team_digest"}:
+    if spec and spec.rules_mode == "profile_only":
         rules = [r for r in rules if key in r.profiles]
-    if key == "outsider":
+    elif spec and spec.rules_mode == "outsider_only":
         # An outsider answer can reach the sender. Team rules name people and owners,
         # so an outsider run gets only a rule that names the outsider principal.
         rules = [r for r in rules if "outsider" in r.principals]
+    elif spec and spec.rules_mode == "none":
+        rules = []
     for index, rule in enumerate(rules):
         heading = "## Team rules\nThe team wrote these rules. They apply to this run.\n\n"
         text += "\n\n" + (heading if index == 0 else "") + f"### {rule.name}\n{rule.body}"
         check_size(workspace.root / rule.path)
-    if key not in {"outsider", "digest", "team_digest"}:
+    if not spec or spec.include_skills:
         for index, skill in enumerate(workspace.skills):
             if index == 0:
                 text += (
@@ -117,13 +127,14 @@ def build(
             text += f"• {skill.name}: {skill.description}"
             check_size(f"{workspace.root / skill.path} (skill {skill.name})")
     # Recall uses only the space left after required facts, rules, and skills.
-    if deep or key in {"person_dm", "team_channel", "agent_request"}:
+    memory_mode = "full" if deep else (spec.memory_mode if spec else "none")
+    if memory_mode == "full":
         for notes, descriptions in ((True, True), (False, True), (False, False)):
             recall = _memory_facts(workspace, principal, key, notes=notes, descriptions=descriptions)
             if len(text) + len(recall) + 2 <= limit:
                 text += "\n\n" + recall
                 break
-    elif key == "tainted":
+    elif memory_mode == "lists_only":
         # Tainted alert runs see team-visible list titles so chat-taught workflows apply to alerts;
         # private lists and team notes stay hidden.
         for descriptions in (True, False):
@@ -162,7 +173,7 @@ def _memory_facts(workspace, principal, key, *, notes=True, descriptions=True):
 
 
 def validate_workspace_prompts(workspace) -> None:
-    """Reject a workspace before any profile can receive an oversized prompt."""
+    """Reject a workspace before any profile or deep brief can receive an oversized prompt."""
     principals = ["team", "outsider", *(f"person:{p.key}" for p in workspace.people if p.active)]
     channels = [None, *(c.id for c in workspace.config.slack.channels)]
     for profile in PROFILE_TEXTS:
@@ -174,6 +185,30 @@ def validate_workspace_prompts(workspace) -> None:
                     profile,
                     channel_id,
                     event_channel="mcp",
+                    open_asks=10**19,
+                    _fact_reserve=RUN_FACTS_RESERVE,
+                )
+    # Also validate deep runs, including deep + brief_channel (the largest prompt in production).
+    deep_cases = (
+        ("person_dm", None),
+        ("person_dm", "digest"),
+        ("team_channel", None),
+        ("team_channel", "team_digest"),
+        ("routine", "team_digest"),
+    )
+    for profile, brief_channel in deep_cases:
+        for principal in principals:
+            if principal == "outsider":
+                continue
+            for channel_id in channels:
+                build(
+                    workspace,
+                    principal,
+                    profile,
+                    channel_id,
+                    event_channel="deep",
+                    brief_channel=brief_channel,
+                    deliver_to="a team channel (example)",
                     open_asks=10**19,
                     _fact_reserve=RUN_FACTS_RESERVE,
                 )
@@ -220,10 +255,11 @@ async def build_for_run(conn, workspace, authority, event, *, now: datetime | No
         _fact_reserve=len(suffix),
         brief_channel=event.payload.get("brief_channel") if deep else None,
         deliver_to=deliver_to,
+        deep_kind=event.payload.get("deep_kind") if deep else None,
     ) + suffix
 
 
-def _facts(workspace, principal, key, channel_id, now, event_channel, open_asks) -> str:
+def _facts(workspace, principal, key, channel_id, now, event_channel, open_asks, spec=None) -> str:
     """State who, when, and where. The model cannot see these facts any other way."""
     config = workspace.config
     person = None
@@ -239,7 +275,7 @@ def _facts(workspace, principal, key, channel_id, now, event_channel, open_asks)
             lines.append(f"• Language: {person.language}")
     if key == "team_digest" and config.language:
         lines.append(f"• Language: {config.language}")
-    if key in {"person_dm", "team_channel", "tainted", "routine", "agent_request"}:
+    if spec and spec.include_github_repos and key != "deep":
         lines.append("• GitHub repositories: " + (", ".join(config.github.repositories) or "none"))
     timezone = person.timezone if person else config.timezone
     local = (now or datetime.now(UTC)).astimezone(ZoneInfo(timezone))

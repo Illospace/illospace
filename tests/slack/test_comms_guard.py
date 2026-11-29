@@ -261,3 +261,66 @@ async def test_external_tainted_and_outsider_cannot_use_auto_mode_slack(app, rpc
     assert (await _rpc_call(rpc, token, "slack_send_dm", {"person": "ben", "text": "Hi"}))[
         "decision"
     ] == "deny"
+
+
+async def test_comms_review_releases_parent_row_lock_prevents_toctou_and_records_honest_failure(
+    app, rpc, slack_client
+):
+    ctx = app.state.ctx
+    _, parent_run, token = await _make_agent_run(app)
+    lock_free_during_review = False
+
+    class LockCheckBrain:
+        async def run(self, request):
+            nonlocal lock_free_during_review
+            # Verify parent run row is NOT locked during quarantined review, then flip personal_read
+            # to prove Phase 3 re-locks and re-checks fresh run flags (TOCTOU protection).
+            async with ctx.pool.connection() as check_conn:
+                async with check_conn.transaction():
+                    row = await one(
+                        check_conn,
+                        "SELECT id FROM runs WHERE id=%s FOR UPDATE NOWAIT",
+                        (parent_run["id"],),
+                    )
+                    lock_free_during_review = row is not None
+                    await check_conn.execute(
+                        "UPDATE runs SET personal_read=true WHERE id=%s",
+                        (parent_run["id"],),
+                    )
+            yield BrainEvent(type="final", text='{"verdict": "allow", "reason": "ok"}', usage={})
+
+    original_brain = ctx.brain_client
+    ctx.brain_client = LockCheckBrain()
+    try:
+        res = await _rpc_call(
+            rpc, token, "slack_post_channel", {"channel": "#team", "text": "Staging is green."}
+        )
+        assert lock_free_during_review is True
+        # Even though review said allow, Phase 3 re-checked personal_read=True and forced draft.
+        assert res["decision"] == "draft"
+    finally:
+        ctx.brain_client = original_brain
+
+    # Verify errored review run is recorded with honest status='failed' (not 'completed').
+    _, _, token2 = await _make_agent_run(app)
+
+    class ErrorBrain:
+        async def run(self, request):
+            yield BrainEvent(type="error", category="runtime", text="boom")
+
+    ctx.brain_client = ErrorBrain()
+    try:
+        failed = await _rpc_call(
+            rpc, token2, "slack_post_channel", {"channel": "#team", "text": "Staging is green 2."}
+        )
+        assert failed["decision"] == "draft"
+    finally:
+        ctx.brain_client = original_brain
+
+    async with ctx.pool.connection() as conn:
+        review_row = await one(
+            conn,
+            "SELECT status, error FROM runs WHERE profile='comms_review' ORDER BY id DESC LIMIT 1",
+        )
+    assert review_row["status"] == "failed"
+    assert review_row["error"]

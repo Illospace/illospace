@@ -675,6 +675,11 @@ async def apply(ctx, event, text=None, *, error=None):
 
 
 class BoardAdapter:
+    store_event_text = False
+    run_preparers = False
+    run_claims = False
+    store_final_answer = False
+
     def __init__(self, ctx):
         self.ctx = ctx
 

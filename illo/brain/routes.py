@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import get_args
 
 from illo.brain.client import ProviderAuth
+from illo.brain.profiles import RUN_KINDS
 from illo.connectors import chatgpt
 from illo.db import one
 from illo.workspace import RunKind
@@ -61,11 +62,11 @@ def resolve_route(workspace, kind: RunKind) -> Route:
 
 
 def sends_refresh_notice(kind: RunKind) -> bool:
-    return kind not in {"digest", "deep", "board_coordinator"}
+    return RUN_KINDS[kind].sends_refresh_notice
 
 
 def raises_failure(kind: RunKind) -> bool:
-    return kind in {"digest", "deep", "board_coordinator"}
+    return RUN_KINDS[kind].raises_failure
 
 
 def web_search_allowed(workspace, route: Route, provider: dict, deep) -> bool:

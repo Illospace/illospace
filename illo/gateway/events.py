@@ -1,5 +1,7 @@
 """Channel adapters supply data, not authority."""
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from psycopg.types.json import Jsonb
@@ -35,6 +37,18 @@ async def record_event(
          authority.person_id if authority else None, Jsonb(payload)),
     )
     return row["id"] if row else None
+
+
+@dataclass(frozen=True)
+class ChannelPolicy:
+    """Per-channel lifecycle flags and hooks registered independently of transport adapters."""
+
+    store_event_text: bool = True
+    run_preparers: bool = True
+    run_claims: bool = True
+    store_final_answer: bool = True
+    enrich_event: Callable[..., Awaitable[dict]] | None = None
+    claim_event: Callable[[InboundEvent], InboundEvent] | None = None
 
 
 class ChannelAdapter(Protocol):

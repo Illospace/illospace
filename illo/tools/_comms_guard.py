@@ -8,21 +8,18 @@ Layer 2 (quarantined zero-tool review): runs an isolated brain call with profile
 or risky/sensitive content. Fails closed to `draft` on any error or timeout.
 """
 
-import asyncio
 import hashlib
 import json
 import logging
 import re
-from contextlib import aclosing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from illo.brain.client import RunRequest
 from illo.brain.prompts import PROFILE_TEXTS
-from illo.brain.routes import resolve_route, select_payer
+from illo.brain.run_manager import RunManager
 from illo.db import one
-from illo.gateway.principal import Authority
-from illo.ledger import kv, runs
+from illo.ledger import kv
 from illo.tools._format import data_text
 from illo.tools.checks import Decision
 from illo.tools.registry import ToolContext
@@ -59,6 +56,22 @@ HIDDEN_FORMAT_CHARS = frozenset({
     "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
     "\u2066", "\u2067", "\u2068", "\u2069",
 })
+
+
+@dataclass(frozen=True)
+class PendingReview:
+    """Deferred quarantined review payload executed outside the parent run's DB row lock."""
+
+    principal: str
+    person_id: int | None
+    run_id: int
+    action_label: str
+    target_label: str
+    content_source: str
+    content_heading: str
+    text: str
+    original_request: str = ""
+    allow_draft: bool = True
 
 
 def contains_secret(text: str) -> bool:
@@ -166,106 +179,46 @@ async def _request_context(ctx: ToolContext) -> str:
     return str(row["payload"].get("text") or "")[:1500]
 
 
-async def _review_with_brain(
-    ctx: ToolContext,
-    *,
-    action_label: str,
-    target_label: str,
-    content_source: str,
-    content_heading: str,
-    text: str,
-) -> Decision:
-    app = ctx.app
-    brain = getattr(app, "brain_client", None)
-    if brain is None:
-        return Decision("draft", "Auto-review unavailable; approval needed")
-
-    route = resolve_route(app.workspace, "agent_request")
-    authority = Authority(
-        ctx.run["principal"],
-        "agent_request",
-        ctx.run.get("person_id"),
-        tainted=False,
-    )
-    try:
-        payer = await select_payer(app, route, authority, notify=False)
-    except Exception:
-        log.warning("Auto-review payer selection failed for run %s", ctx.run["id"])
-        return Decision("draft", "Auto-review unavailable; approval needed")
-    if payer is None:
-        return Decision("draft", "Auto-review unavailable; approval needed")
-
-    original = await _request_context(ctx)
+async def execute_review(app, pending: PendingReview) -> Decision:
+    """Execute a quarantined zero-tool review through RunManager outside any parent DB lock."""
     parts = [
-        f"Action: {action_label}",
-        f"Destination: {target_label}",
-        f"Requester principal: {ctx.run['principal']}",
+        f"Action: {pending.action_label}",
+        f"Destination: {pending.target_label}",
+        f"Requester principal: {pending.principal}",
     ]
-    if original:
-        parts.append("Original agent submission:\n" + data_text("agent-request", original))
-    parts.append(f"{content_heading}:\n" + data_text(content_source, text))
+    if pending.original_request:
+        parts.append("Original agent submission:\n" + data_text("agent-request", pending.original_request))
+    parts.append(f"{pending.content_heading}:\n" + data_text(pending.content_source, pending.text))
     user_message = "\n\n".join(parts)
 
-    review_run_id = None
-    try:
-        # Use a separate connection so the review run token is committed before brain connects.
-        async with app.pool.connection() as review_conn:
-            review_run = await runs.create(
-                review_conn,
-                principal=ctx.run["principal"],
-                person_id=ctx.run.get("person_id"),
-                profile="comms_review",
-                tainted=False,
-                provider=payer.provider,
-                model=route.model,
-                tool_limit=1,
-                event_id=None,
-            )
-            review_run_id = review_run["id"]
-            token = await runs.mint_token(review_conn, review_run_id, int(REVIEW_TIMEOUT_S) + 10)
-
-        request = RunRequest(
-            run_id=review_run_id,
-            system_prompt=REVIEW_SYSTEM_PROMPT,
-            user_message=user_message,
-            mcp_url=f"{app.config.public_url.rstrip('/')}/brain/mcp",
-            mcp_token=token,
-            model=route.model,
-            effort=route.effort,
-            max_tool_calls=1,
-            timeout_s=REVIEW_TIMEOUT_S,
-            max_output_tokens=200,
-            **payer.request(),
-        )
-
-        final_text = ""
-        async with asyncio.timeout(REVIEW_TIMEOUT_S + 2):
-            async with aclosing(brain.run(request)) as stream:
-                async for item in stream:
-                    if item.type == "final":
-                        final_text = item.text or ""
-                    elif item.type == "error":
-                        return Decision("draft", "Auto-review failed; approval needed")
-    except Exception:
-        log.warning("Auto-review failed for run %s", ctx.run["id"], exc_info=True)
-        return Decision("draft", "Auto-review unavailable; approval needed")
-    finally:
-        if review_run_id is not None:
-            try:
-                async with app.pool.connection() as review_conn:
-                    await runs.finish(review_conn, review_run_id)
-            except Exception:
-                pass
-
-    parsed = parse_verdict(final_text)
-    if parsed is None:
-        return Decision("draft", "Auto-review could not confirm safety; approval needed")
-    verdict, reason = parsed
-    if verdict == "allow":
-        return Decision("allow", reason or "Approved by Auto Mode review")
-    if verdict == "deny":
-        return Decision("deny", reason or "Blocked by Auto Mode safety review")
-    return Decision("draft", reason or "Flagged for your approval by Auto Mode review")
+    gateway = getattr(app, "gateway", None)
+    manager = getattr(gateway, "run_manager", None) or RunManager(app)
+    result = await manager.run_quarantined_review(
+        principal=pending.principal,
+        person_id=pending.person_id,
+        route_kind="agent_request",
+        system_prompt=REVIEW_SYSTEM_PROMPT,
+        user_message=user_message,
+        timeout_s=REVIEW_TIMEOUT_S,
+        max_output_tokens=200,
+    )
+    if not result.ok:
+        verdict = Decision("draft", result.reason or "Auto-review unavailable; approval needed")
+    else:
+        parsed = parse_verdict(result.text)
+        if parsed is None:
+            verdict = Decision("draft", "Auto-review could not confirm safety; approval needed")
+        else:
+            outcome, reason = parsed
+            if outcome == "allow":
+                verdict = Decision("allow", reason or "Approved by Auto Mode review")
+            elif outcome == "deny":
+                verdict = Decision("deny", reason or "Blocked by Auto Mode safety review")
+            else:
+                verdict = Decision("draft", reason or "Flagged for your approval by Auto Mode review")
+    if verdict.outcome == "draft" and not pending.allow_draft:
+        return Decision("deny", f"{verdict.reason} Ask the person to confirm in Slack.")
+    return verdict
 
 
 async def evaluate(
@@ -278,7 +231,7 @@ async def evaluate(
     args: dict,
     text: str,
     policy: Literal["auto", "draft", "off"],
-) -> Decision:
+) -> Decision | PendingReview:
     """Apply workspace policy, deterministic safety checks, and quarantined Auto Mode review."""
     if policy == "off":
         return Decision("deny", "Agent Slack messages are disabled for this destination")
@@ -289,15 +242,24 @@ async def evaluate(
     )
     if hard is not None:
         return hard
+    if ctx.review_decision is not None:
+        return ctx.review_decision
     action_label = "post to team Slack channel" if kind == "channel" else "send Slack DM to teammate"
-    return await _review_with_brain(
-        ctx,
+    pending = PendingReview(
+        principal=ctx.run["principal"],
+        person_id=ctx.run.get("person_id"),
+        run_id=ctx.run["id"],
         action_label=action_label,
         target_label=target_label,
         content_source="proposed-message",
         content_heading="Proposed Slack message",
         text=text,
+        original_request=await _request_context(ctx),
+        allow_draft=True,
     )
+    if ctx.defer_review:
+        return pending
+    return await execute_review(ctx.app, pending)
 
 
 async def review_memory(
@@ -307,7 +269,7 @@ async def review_memory(
     target_label: str,
     text: str,
     allow_draft: bool,
-) -> Decision:
+) -> Decision | PendingReview:
     """Run deterministic checks and quarantined Auto Mode review for agent-requested memory updates."""
     if contains_secret(text):
         return Decision("deny", "Memory content appears to contain a secret or credential")
@@ -316,19 +278,28 @@ async def review_memory(
             "draft" if allow_draft else "deny",
             "Hidden formatting characters need your approval",
         )
+    if ctx.review_decision is not None:
+        verdict = ctx.review_decision
+        if verdict.outcome == "draft" and not allow_draft:
+            return Decision("deny", f"{verdict.reason} Ask the person to confirm in Slack.")
+        return verdict
     labels = {
         "note_save": "save team memory note",
         "list_save": "save team workflow list",
         "note_forget": "forget team memory note",
     }
-    verdict = await _review_with_brain(
-        ctx,
+    pending = PendingReview(
+        principal=ctx.run["principal"],
+        person_id=ctx.run.get("person_id"),
+        run_id=ctx.run["id"],
         action_label=labels[action],
         target_label=target_label,
         content_source="proposed-memory",
         content_heading="Proposed memory update",
         text=text[:4000],
+        original_request=await _request_context(ctx),
+        allow_draft=allow_draft,
     )
-    if verdict.outcome == "draft" and not allow_draft:
-        return Decision("deny", f"{verdict.reason} Ask the person to confirm in Slack.")
-    return verdict
+    if ctx.defer_review:
+        return pending
+    return await execute_review(ctx.app, pending)
