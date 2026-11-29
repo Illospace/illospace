@@ -1,4 +1,4 @@
-"""Only the owner can keep, correct, or remove a note proposal in its DM."""
+"""Only the saver or an owner can keep or remove a pending note card in its DM."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ import yaml
 from illo import notes
 from illo.cli import execute, parser
 from illo.config import Config
-from illo.db import all_rows, one
+from illo.db import one
 from illo.ledger import items, people
 from illo.notes import gitstore
 from illo.workspace import WorkspaceError, load_workspace
@@ -24,7 +24,7 @@ async def click(ctx, row, choice, person="ada", **changes):
         ctx,
         owner,
         {
-            "action_id": f"note:{row['id']}:{choice}",
+            "action_id": f"memory:{row['id']}:{choice}",
             "channel": row["slack_channel"],
             "message_ts": row["slack_ts"],
             **changes,
@@ -32,16 +32,16 @@ async def click(ctx, row, choice, person="ada", **changes):
     )
 
 
-async def test_propose_card_keep_indexes_file(note_ctx, proposal, slack_client, rpc, rpc_token):
+async def test_pending_note_card_keep_indexes_file(note_ctx, proposal, slack_client, rpc, rpc_token):
     row = proposal
     assert row["state"] == "pending"
     assert not list(note_ctx.workspace.root.glob("notes/*launch*"))
     card = next(c for c in slack_client.calls if c["method"] == "chat_postMessage")
     assert card["text"] == "I noted: Acme ships on Tuesday."
     buttons = card["blocks"][1]["elements"]
-    assert [b["text"]["text"] for b in buttons] == ["Keep", "Correct…", "Remove"]
+    assert [b["text"]["text"] for b in buttons] == ["Keep", "Remove"]
     await click(note_ctx, row, "keep")
-    path = note_ctx.workspace.root / "notes" / f"launch-decision-{row['id']}.md"
+    path = note_ctx.workspace.root / "notes" / row["target"]
     text = path.read_text()
     front = yaml.safe_load(text.split("---")[1])
     assert front["visibility"] == "team" and front["author"] == "ada"
@@ -50,9 +50,9 @@ async def test_propose_card_keep_indexes_file(note_ctx, proposal, slack_client, 
     async with note_ctx.pool.connection() as conn:
         item = await items.get(conn, "note:" + path.name)
         assert item["kind"] == "note" and item["body"] == "Acme ships on Tuesday."
-        assert (await one(conn, "SELECT state FROM note_proposals WHERE id=%s", (row["id"],)))[
+        assert (await one(conn, "SELECT state FROM memory_changes WHERE id=%s", (row["id"],)))[
             "state"
-        ] == "kept"
+        ] == "saved"
     _, token = rpc_token
     response = await rpc(
         token, "tools/call", {"name": "notes_search", "arguments": {"query": "Tuesday"}}
@@ -62,43 +62,20 @@ async def test_propose_card_keep_indexes_file(note_ctx, proposal, slack_client, 
     assert len(list(note_ctx.workspace.root.glob("notes/*launch*"))) == 1
 
 
-async def test_correct_thread_claim(note_ctx, proposal, replay, fake_brain, slack_client):
-    await click(note_ctx, proposal, "correct")
-    assert slack_client.calls[-1]["thread_ts"] == proposal["slack_ts"]
-    result = await replay(
-        text="Acme ships on Wednesday.",
-        reply_to=proposal["slack_ts"],
-        payload={"channel_id": proposal["slack_channel"], "thread_ts": proposal["slack_ts"]},
-    )
-    assert result["decision"] == "claimed"
-    assert result["text"] == "The note is saved."
-    assert not fake_brain.requests
-    async with note_ctx.pool.connection() as conn:
-        item = await one(conn, "SELECT * FROM items WHERE kind='note' AND title='Launch decision'")
-        assert item["body"] == "Acme ships on Wednesday."
-
-
 async def test_remove_and_wrong_owner_or_channel(note_ctx, proposal):
     await click(note_ctx, proposal, "keep", person="ben")
-    await click(note_ctx, proposal, "remove", channel="C_ACME_TEAM")
+    await click(note_ctx, proposal, "discard", channel="C_ACME_TEAM")
     await click(note_ctx, proposal, "keep", message_ts="wrong")
     assert not list(note_ctx.workspace.root.glob("notes/*launch*"))
     async with note_ctx.pool.connection() as conn:
-        assert await one(conn, "SELECT id FROM note_proposals WHERE id=%s", (proposal["id"],))
-    await click(note_ctx, proposal, "remove")
+        assert (await one(conn, "SELECT state FROM memory_changes WHERE id=%s", (proposal["id"],)))[
+            "state"
+        ] == "pending"
+    await click(note_ctx, proposal, "discard")
     async with note_ctx.pool.connection() as conn:
-        assert not await one(conn, "SELECT id FROM note_proposals WHERE id=%s", (proposal["id"],))
-    assert not list(note_ctx.workspace.root.glob("notes/*launch*"))
-
-
-async def test_wrong_person_cannot_correct(note_ctx, proposal, replay):
-    await click(note_ctx, proposal, "correct")
-    result = await replay(
-        sender="U_ACME_BEN",
-        text="Wrong correction.",
-        payload={"channel_id": proposal["slack_channel"], "thread_ts": proposal["slack_ts"]},
-    )
-    assert result["decision"] != "claimed"
+        assert (await one(conn, "SELECT state FROM memory_changes WHERE id=%s", (proposal["id"],)))[
+            "state"
+        ] == "forgotten"
     assert not list(note_ctx.workspace.root.glob("notes/*launch*"))
 
 
@@ -143,13 +120,10 @@ async def test_git_store_local_remote_and_other_staged_file(note_ctx, proposal, 
     git(root, "add", "unrelated.txt")
     note_ctx.workspace.config.workspace.git_push = True
     await click(note_ctx, proposal, "keep")
-    assert git(root, "log", "-1", "--format=%s") == "note: Launch decision"
+    assert git(root, "log", "-1", "--format=%s") == "memory: note Launch decision"
     assert git(root, "diff", "--cached", "--name-only") == "unrelated.txt"
     assert git(remote, "rev-parse", "refs/heads/main") == git(root, "rev-parse", "HEAD")
-    assert (
-        git(root, "show", "--format=", "--name-only", "HEAD")
-        == f"notes/launch-decision-{proposal['id']}.md"
-    )
+    assert git(root, "show", "--format=", "--name-only", "HEAD") == f"notes/{proposal['target']}"
 
 
 async def test_failed_push_leaves_note_and_sensor(note_ctx, proposal, tmp_path):
@@ -163,9 +137,9 @@ async def test_failed_push_leaves_note_and_sensor(note_ctx, proposal, tmp_path):
         row = await one(conn, "SELECT * FROM sensors WHERE key='workspace'")
         assert row["last_error_at"]
         assert "failed" in row["detail"]
-        assert (await one(conn, "SELECT state FROM note_proposals WHERE id=%s", (proposal["id"],)))[
+        assert (await one(conn, "SELECT state FROM memory_changes WHERE id=%s", (proposal["id"],)))[
             "state"
-        ] == "kept"
+        ] == "saved"
 
 
 async def test_no_git_push_by_default(note_ctx, monkeypatch, tmp_path):
@@ -212,28 +186,11 @@ async def test_concurrent_keep_writes_once(note_ctx, proposal):
     assert len(list(note_ctx.workspace.root.glob("notes/*launch*"))) == 1
 
 
-async def test_failed_card_keeps_pending_proposal(note_ctx, rpc, rpc_token, monkeypatch):
+async def test_failed_card_keeps_pending_change(note_ctx, rpc, rpc_token, monkeypatch):
     async def failed(*args, **kwargs):
         raise RuntimeError("Do not print service details")
 
     monkeypatch.setattr(note_ctx.slack_client, "chat_postMessage", failed)
-    _, token = rpc_token
-    response = await rpc(
-        token,
-        "tools/call",
-        {
-            "name": "notes_propose",
-            "arguments": {"title": "A new note", "text": "Keep this pending.", "about": "A test"},
-        },
-    )
-    result = read_result(response.json()["result"])
-    assert result["decision"] == "allow" and not result["result"]["card_sent"]
-    async with note_ctx.pool.connection() as conn:
-        assert await one(conn, "SELECT id FROM note_proposals WHERE state='pending'")
-        assert (await one(conn, "SELECT * FROM sensors WHERE key='notes'"))["last_error_at"]
-
-
-async def test_approved_personal_draft_starts_proposal_once(note_ctx, rpc, rpc_token):
     run, token = rpc_token
     async with note_ctx.pool.connection() as conn:
         await conn.execute("UPDATE runs SET personal_read=true WHERE id=%s", (run["id"],))
@@ -241,26 +198,12 @@ async def test_approved_personal_draft_starts_proposal_once(note_ctx, rpc, rpc_t
         token,
         "tools/call",
         {
-            "name": "notes_propose",
-            "arguments": {
-                "title": "Share a fact",
-                "text": "The owner approves this fact.",
-                "about": "A decision",
-            },
+            "name": "note_save",
+            "arguments": {"title": "A new note", "text": "Keep this pending.", "about": "A test"},
         },
     )
-    draft_id = read_result(response.json()["result"])["result"]["draft_id"]
+    result = read_result(response.json()["result"])
+    assert result["decision"] == "draft" and not result["result"]["card_sent"]
     async with note_ctx.pool.connection() as conn:
-        draft = await one(conn, "SELECT * FROM drafts WHERE id=%s", (draft_id,))
-    performer = note_ctx.draft_performers["notes_propose"]
-    await performer(note_ctx, draft)
-    async with note_ctx.pool.connection() as conn:
-        assert not await all_rows(conn, "SELECT * FROM note_proposals")
-        await conn.execute("UPDATE drafts SET state='approved' WHERE id=%s", (draft_id,))
-    await performer(note_ctx, draft)
-    await performer(note_ctx, draft)
-    async with note_ctx.pool.connection() as conn:
-        rows = await all_rows(conn, "SELECT * FROM note_proposals")
-    assert len(rows) == 1 and rows[0]["owner_person_id"] == run["person_id"]
-    await click(note_ctx, rows[0], "keep")
-    assert list(note_ctx.workspace.root.glob("notes/share-a-fact*"))
+        assert await one(conn, "SELECT id FROM memory_changes WHERE state='pending'")
+        assert (await one(conn, "SELECT * FROM sensors WHERE key='memory'"))["last_error_at"]

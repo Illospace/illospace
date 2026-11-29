@@ -12,7 +12,7 @@ from .schemas import GetKnowledge, Search
 # The search builder can add this function without a dependency on its service.
 search = getattr(shared_search, "search", None)
 SEARCH_USES_CONTEXT = bool(search and "ctx" in inspect.signature(search).parameters)
-CAPABILITIES = ("capabilities", "knowledge.search", "knowledge.get", "workspace.search")
+CAPABILITIES = ("capabilities", "knowledge.search", "knowledge.get")
 
 
 def capabilities(ctx) -> dict:
@@ -206,14 +206,10 @@ async def read(ctx, args: dict) -> dict:
     if query.sources:
         results = [row for row in results if row["source"] in query.sources]
     results = results[:limit]
-    if capability == "workspace.search":
-        return {"query": query.query, "results": results}
     return {
         "query": query.query,
         "sources": query.sources,
         "kinds": query.kinds,
-        "semantic_available": False,
-        "semantic_degraded_reason": "not_configured",
         "requested_limit": query.limit,
         "effective_limit": limit,
         "results": results,

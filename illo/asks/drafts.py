@@ -122,11 +122,7 @@ async def tick(ctx):
 
 
 def can_perform(ctx, draft):
-    return (
-        draft["kind"] in ctx.draft_performers
-        or draft["kind"] == "slack_post"
-        or draft["kind"] in ctx.registry.tools
-    )
+    return draft["kind"] in ctx.draft_performers or draft["kind"] in ctx.registry.tools
 
 
 async def perform(ctx, draft):
@@ -134,14 +130,6 @@ async def perform(ctx, draft):
     fn = ctx.draft_performers.get(draft["kind"])
     if fn:
         await fn(ctx, draft)
-        return
-    if draft["kind"] == "slack_post":
-        if not ctx.slack_client or not draft["destination"].startswith("channel:"):
-            raise ValueError("Slack is not connected or the destination is invalid")
-        content = draft["content"]
-        await ctx.slack_client.chat_postMessage(
-            channel=draft["destination"][8:], text=content["text"], blocks=content.get("blocks")
-        )
         return
     # A registry draft stores the validated arguments. Approval authorizes this one write.
     tool = ctx.registry.tools[draft["kind"]]

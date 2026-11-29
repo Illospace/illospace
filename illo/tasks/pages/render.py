@@ -9,9 +9,18 @@ from zoneinfo import ZoneInfo
 from illo.channels.slack.tasks import _can_review, _visible, holder_name
 from illo.db import all_rows, one
 from illo.ledger import digest_snapshot, tasks
-from illo.tasks import list_page, pages, progress
+from illo.tasks import pages, progress
 from illo.tasks.pages import images, markdown, outside, signin
+from illo.tasks.pages.links import safe_link
 from illo.tools.web import normalize_url
+
+STATES = {
+    "todo": "to do",
+    "working": "in work",
+    "review": "in review",
+    "done": "done",
+    "cancelled": "cancelled",
+}
 
 HEADERS = {
     "Cache-Control": "no-store",
@@ -173,7 +182,7 @@ async def task_intro(ctx, conn, row, person, events, *, board=False):
     if row['waits_for']:
         since_words = 'today' if days == 0 else '1 day' if days == 1 else f'{days} days'
         body += '<li class="wait">' + e(f'Waits for {wait} · {since_words}') + '</li>'
-    body += '<li>' + e(list_page.STATES[row['state']].capitalize()) + '</li><li>' + e('Holder: ' + holder) + '</li>'
+    body += '<li>' + e(STATES[row['state']].capitalize()) + '</li><li>' + e('Holder: ' + holder) + '</li>'
     if row['due_at']:
         body += '<li>' + e('Due: ' + time(row['due_at'], person)) + '</li>'
     # The brief writes this reason inside a sentence. On the page it stands alone.
@@ -246,7 +255,7 @@ async def page(ctx, conn, row, person, token, *, message='', failed=None):
     body += '</div><ul class="links">'
     labels = {'ticket': 'Ticket', 'repo': 'Repository', 'repository': 'Repository', 'pull': 'Pull request', 'pr': 'Pull request', 'evidence': 'Evidence', 'source': 'Source'}
     for item in row['links']:
-        if list_page.safe_link(item.get('url', '')):
+        if safe_link(item.get('url', '')):
             label = item.get('title') or labels.get(item.get('kind'), item.get('kind', 'Evidence').capitalize())
             body += '<li>' + markdown.link(item['url'], label) + '</li>'
     if link := digest_snapshot.thread_link(row):

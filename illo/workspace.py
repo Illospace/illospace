@@ -396,7 +396,7 @@ class PagesConfig(Model):
         if value is not None:
             from urllib.parse import urlsplit
 
-            from illo.tasks.list_page import safe_link
+            from illo.tasks.pages.links import safe_link
 
             parsed = urlsplit(value)
             if (not safe_link(value) or parsed.query or parsed.fragment
@@ -894,8 +894,6 @@ def load_workspace(root: Path | str) -> Workspace:
     if digest_path.exists():
         text = _read(digest_path)
         digest_instructions = _front(digest_path)["body"] if text.startswith("---\n") else text.strip()
-    if digest_instructions is None:
-        digest_instructions = next((r.body for r in routines if r.name == "daily-digest"), None)
     team_path = root / "routines/team-digest.md"
     team_instructions = None
     if team_path.exists():

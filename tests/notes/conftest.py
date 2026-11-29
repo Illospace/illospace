@@ -22,19 +22,21 @@ async def note_ctx(app, tmp_path):
 async def rpc_token(rpc_token, app):
     run, token = rpc_token
     async with app.state.ctx.pool.connection() as conn:
-        await conn.execute("UPDATE runs SET profile='agent_request' WHERE id=%s", (run["id"],))
-    run["profile"] = "agent_request"
+        await conn.execute("UPDATE runs SET profile='person_dm' WHERE id=%s", (run["id"],))
+    run["profile"] = "person_dm"
     return run, token
 
 
 @pytest.fixture
 async def proposal(note_ctx, rpc, rpc_token):
     run, token = rpc_token
+    async with note_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE runs SET personal_read=true WHERE id=%s", (run["id"],))
     response = await rpc(
         token,
         "tools/call",
         {
-            "name": "notes_propose",
+            "name": "note_save",
             "arguments": {
                 "title": "Launch decision",
                 "text": "Acme ships on Tuesday.",
@@ -43,10 +45,10 @@ async def proposal(note_ctx, rpc, rpc_token):
         },
     )
     result = read_result(response.json()["result"])
-    assert result["decision"] == "allow"
+    assert result["decision"] == "draft"
     from illo.db import one
 
     async with note_ctx.pool.connection() as conn:
         return await one(
-            conn, "SELECT * FROM note_proposals WHERE id=%s", (result["result"]["proposal_id"],)
+            conn, "SELECT * FROM memory_changes WHERE id=%s", (result["result"]["change_id"],)
         )

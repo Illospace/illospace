@@ -13,9 +13,9 @@ from illo.db import one
 from illo.ledger import ask_workflow as ledger
 from illo.ledger import audit
 from illo.ledger import board as board_ledger
-from illo.tasks.list_page import safe_link
 from illo.tasks.pages import markdown, outside, render, signin
 from illo.tasks.pages.files import file_response
+from illo.tasks.pages.links import safe_link
 
 
 def seen(row):

@@ -155,18 +155,6 @@ async def test_channel_listen_and_off(conn, workspace):
     assert await resolve(conn, event, off) is None
 
 
-async def test_direct_handler_skips_brain(app, replay, fake_brain, channel):
-    async def direct(ctx, event, authority):
-        assert authority.principal == "person:ada"
-        return "The action is complete."
-
-    app.state.ctx.gateway.register_direct("slack", "dm", direct)
-    result = await replay()
-    assert result["decision"] == "direct"
-    assert channel.final[0][1] == "The action is complete."
-    assert not fake_brain.requests
-
-
 async def test_timeout_finishes_and_revokes_token(app, replay, channel):
     class SlowBrain:
         async def run(self, request):

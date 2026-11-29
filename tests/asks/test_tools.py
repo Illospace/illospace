@@ -30,7 +30,7 @@ async def test_create_answer_cancel_and_digest(app, rpc, rpc_token):
     assert f"id {ask_id}" in listed["result"]
     got = await call(rpc, token, "asks_get", {"id": ask_id})
     assert "Review Acme plan?" in got["result"]
-    digest = await call(rpc, token, "asks_digest")
+    digest = await call(rpc, token, "digest_snapshot")
     assert len(snapshot_data(digest["result"])["asks"]) == 1
     result = await call(rpc, token, "asks_answer", {"id": ask_id, "text": "Use the reviewed plan."})
     assert result["decision"] == "draft"
@@ -58,7 +58,7 @@ async def test_digest_and_rule_removal_are_dm_only(app, rpc, profile):
             model="fake",
         )
         token = await runs.mint_token(conn, run["id"], 60)
-    result = await call(rpc, token, "asks_digest")
+    result = await call(rpc, token, "digest_snapshot")
     assert result["decision"] == "deny"
     result = await call(rpc, token, "rules_remove_mine", {"id": 1})
     assert result["decision"] == "deny"

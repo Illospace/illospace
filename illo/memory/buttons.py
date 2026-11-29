@@ -6,8 +6,9 @@ from datetime import UTC, datetime, timedelta
 from illo.asks.cards import escape
 from illo.db import one
 from illo.ledger import audit, kv, people, sensors
-from illo.memory import saves
+from illo.memory import files, saves
 from illo.notes.files import file_path
+from illo.slackapi import dm_person
 from illo.tools.registry import Refusal
 
 CORRECT = "Tell me what is wrong, in this thread. I correct it."
@@ -24,6 +25,35 @@ def card(row):
             for choice, label in [("correct", "Correct"), ("forget", "Forget")]
         ]},
     ]
+
+
+def pending_card(row):
+    _, body = files.split(row["after_text"])
+    preview = (body or row["title"]).strip()
+    text = "I noted: " + preview
+    return text, [
+        {"type": "section", "text": {"type": "plain_text", "text": text[:3000]}},
+        {"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": label},
+             "action_id": f"memory:{row['id']}:{choice}", "value": str(row["id"])}
+            for choice, label in [("keep", "Keep"), ("discard", "Remove")]
+        ]},
+    ]
+
+
+async def send_pending(ctx, conn, row, owner_key):
+    text, blocks = pending_card(row)
+    try:
+        sent = await dm_person(ctx, owner_key, text, blocks)
+    except Exception:
+        await sensors.error(conn, "memory", "The note card could not be sent. Illo will try again.")
+        return None
+    if sent:
+        await conn.execute(
+            "UPDATE memory_changes SET slack_channel=%s,slack_ts=%s,thread_ts=%s WHERE id=%s",
+            (sent["channel"], sent["ts"], sent["ts"], row["id"]),
+        )
+    return sent
 
 
 async def notice(ctx, conn, row, channel, thread):
@@ -96,8 +126,35 @@ async def forget(ctx, conn, row, person):
     return "Forgotten." if text is None else "Restored the earlier text."
 
 
+async def keep_pending(ctx, conn, row, person):
+    async with ctx.reload_lock:
+        committed = await saves.persist(
+            ctx,
+            conn,
+            row["kind"],
+            row["target"],
+            row["after_text"],
+            "memory: note " + row["title"],
+        )
+        await conn.execute(
+            "UPDATE memory_changes SET state='saved',updated_at=now() WHERE id=%s",
+            (row["id"],),
+        )
+        await audit.write(
+            conn,
+            principal="person:" + person["key"],
+            tool="note_save",
+            args={},
+            decision="allow",
+            reason="The pending note is kept.",
+            run_id=row["run_id"],
+            target=f"memory:{row['id']}",
+        )
+    return "The note is saved." if committed else "The note is saved, but I could not push it to the workspace repository."
+
+
 async def action(ctx, person, action):
-    match = re.fullmatch(r"memory:([1-9][0-9]*):(correct|forget)", action.get("action_id", ""))
+    match = re.fullmatch(r"memory:([1-9][0-9]*):(correct|forget|keep|discard)", action.get("action_id", ""))
     if not match or not ctx.slack_client:
         return
     change_id, choice = match.groups()
@@ -110,10 +167,27 @@ async def action(ctx, person, action):
             await ctx.slack_client.chat_postEphemeral(channel=row["slack_channel"],
                 user=person["slack_id"], text=await refusal(conn, row))
             return
+        if choice in {"keep", "discard"}:
+            if row["state"] != "pending" or not (row["slack_channel"] or "").startswith("D"):
+                return
+            if choice == "discard":
+                await conn.execute(
+                    "UPDATE memory_changes SET state='forgotten',updated_at=now() WHERE id=%s",
+                    (row["id"],),
+                )
+                await edit(ctx, conn, row, "The note proposal is removed.")
+            else:
+                try:
+                    text = await keep_pending(ctx, conn, row, active)
+                except Refusal as exc:
+                    await reply(ctx, row, str(exc))
+                else:
+                    await edit(ctx, conn, row, text)
+            return
         if expired(row):
             await reply(ctx, row, EXPIRED)
             return
-        if row["state"] == "forgotten":
+        if row["state"] in {"forgotten", "pending"}:
             return
         if choice == "forget":
             try:

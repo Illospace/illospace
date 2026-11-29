@@ -1,8 +1,6 @@
 """Send one model-written morning brief in each person's time zone."""
 
-import asyncio
 import logging
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -12,10 +10,8 @@ from psycopg.types.json import Jsonb
 
 from illo.asks.cards import escape, section
 from illo.asks.service import post_dm
-from illo.brain.routes import resolve_route
 from illo.channels.slack.formatting import mrkdwn
 from illo.db import one
-from illo.gateway.events import InboundEvent
 from illo.ledger import ask_workflow as ledger
 from illo.ledger import briefs, kv, people
 
@@ -165,73 +161,15 @@ async def snapshot(conn, person, ctx, now=None):
     )
 
 
-class BriefAdapter:
-    """Capture the final reply. Only send_due owns delivery and its retry key."""
-
-    def __init__(self):
-        self.text = None
-
-    async def show_working(self, event):
-        pass
-
-    async def deliver_final(self, event, text):
-        self.text = text
-
-    async def deliver_error(self, event, *, category="internal"):
-        pass
-
-
 async def brief_text(ctx, person, data, due):
-    instructions = ctx.workspace.digest_instructions
-    if instructions is None:
-        instructions = next((r.body for r in ctx.workspace.routines if r.name == "daily-digest"), None)
-    prompt = (instructions or DEFAULT_INSTRUCTIONS).replace("{name}", person["name"])
-    if ctx.workspace.config.digest.deep:
-        prompt += "\n\n" + DEEP_INSTRUCTIONS
+    prompt = (ctx.workspace.digest_instructions or DEFAULT_INSTRUCTIONS).replace("{name}", person["name"])
+    prompt += "\n\n" + DEEP_INSTRUCTIONS
     return await write_brief(ctx, "digest", f"{person['id']}:{due.isoformat()}", prompt,
                              f"person:{person['key']}", "digest_snapshot", data, fallback_text)
 
 
 async def write_brief(ctx, channel, external_id, prompt, principal, snapshot_name, data, fallback, *, channel_id=None):
-    if ctx.workspace.config.digest.deep:
-        return await deep_brief(ctx, channel, external_id, prompt, principal, snapshot_name, data, fallback, channel_id=channel_id)
-    adapter = BriefAdapter()
-    event = InboundEvent(
-        channel=channel,
-        external_id=external_id,
-        kind="scheduled",
-        text=prompt,
-        payload={"principal": principal, snapshot_name: jsonable_encoder(data),
-                 **({"channel_id": channel_id} if channel_id else {})},
-    )
-    try:
-        async with asyncio.timeout(resolve_route(ctx.workspace, "digest").timeout_s):
-            result = await ctx.gateway.receive(event, adapter)
-    except Exception:
-        return fallback(data)
-    if not result.get("error") and adapter.text and adapter.text.strip():
-        return mrkdwn(adapter.text)
-    # A process can stop after the model reply and before Slack delivery.
-    if result.get("duplicate"):
-        row = None
-        with suppress(TimeoutError):
-            async with asyncio.timeout(resolve_route(ctx.workspace, "digest").timeout_s):
-                while True:
-                    async with ctx.pool.connection() as conn:
-                        row = await one(
-                            conn,
-                            "SELECT status,payload FROM events WHERE channel=%s AND external_id=%s",
-                            (channel, event.external_id),
-                        )
-                    # Another process can have this run in work. Wait for its answer.
-                    if not row or row["status"] != "received":
-                        break
-                    await asyncio.sleep(1)
-        if row:
-            if row["status"] == "handled" and row["payload"].get("final_answer"):
-                return mrkdwn(row["payload"]["final_answer"])
-            data = row["payload"]["payload"][snapshot_name]
-    return fallback(data)
+    return await deep_brief(ctx, channel, external_id, prompt, principal, snapshot_name, data, fallback, channel_id=channel_id)
 
 
 async def deep_brief(ctx, channel, external_id, prompt, principal, snapshot_name, data, fallback, *, channel_id=None):
@@ -272,9 +210,7 @@ async def deep_brief(ctx, channel, external_id, prompt, principal, snapshot_name
 
 
 def is_digest(routine):
-    return routine.name == "daily-digest" or routine.path in {
-        "routines/digest.md", "routines/team-digest.md"
-    }
+    return routine.path in {"routines/digest.md", "routines/team-digest.md"}
 
 
 async def send_due(ctx, now=None):

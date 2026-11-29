@@ -45,7 +45,6 @@ SETUP_MODULES = (
     "illo.connectors.google",
     "illo.connectors.oauth",
     "illo.connectors.chat",
-    "illo.tasks.list_page",
     "illo.tasks.pages.web",
     "illo.connectors.chatgpt_oauth",
     "illo.routines.scheduler",

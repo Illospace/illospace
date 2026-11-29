@@ -152,11 +152,11 @@ async def test_unknown_actor_and_personal_read(memory_ctx, call):
     assert result["decision"] == "draft", result
     assert result["result"]["state"] == "pending"
     async with memory_ctx.pool.connection() as conn:
-        assert await one(conn, "SELECT id FROM note_proposals")
-        assert not await one(conn, "SELECT id FROM memory_changes")
+        row = await one(conn, "SELECT * FROM memory_changes WHERE id=%s", (result["result"]["change_id"],))
+        assert row["state"] == "pending"
         assert not await one(conn, "SELECT id FROM drafts")
     card = next(c for c in memory_ctx.slack_client.calls if c.get("blocks"))
-    assert [b["text"]["text"] for b in card["blocks"][1]["elements"]] == ["Keep", "Correct…", "Remove"]
+    assert [b["text"]["text"] for b in card["blocks"][1]["elements"]] == ["Keep", "Remove"]
 
 
 async def test_forget_note_and_list_restore(memory_ctx, call):
@@ -386,10 +386,10 @@ async def test_search_and_note_grants(memory_ctx, call):
     for tool in ("notes_search", "search_all"):
         result, _ = await call(tool, {"query": "research"})
         assert result["decision"] == "allow" and "Research owner" in result["result"]
-    result, run = await call("notes_propose", NOTE, profile="person_dm")
-    assert result["decision"] == "deny"
+    result, run = await call("note_save", NOTE, profile="person_dm")
+    assert result["decision"] == "allow"
     names = {t["name"] for t in memory_ctx.registry.list_tools(run)}
-    assert {"note_save", "list_save"} <= names and "notes_propose" not in names
+    assert {"note_save", "list_save"} <= names and "notes_propose" not in memory_ctx.registry.tools
 
 
 async def test_forget_button_after_a_correction_request(memory_ctx, call):

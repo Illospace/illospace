@@ -99,7 +99,8 @@ async def test_one_model_brief_with_digest_file_and_person_credentials(
     fake_brain.final_text = "Morning, Ada. Please [review the plan](https://example.com/plan)."
     ctx.workspace.routines.append(
         Routine(
-            name="daily-digest",
+            name="digest",
+            path="routines/digest.md",
             schedule="* * * * *",
             principal="person:ada",
             destination="person:ada",
@@ -228,16 +229,13 @@ async def test_tool_scope_and_snapshot_agree(app, rpc, rpc_token, monkeypatch):
                 list_key="launches", title="Complete example title " * 20, holder="person:ada")
             await tasks.done(conn, row["id"], workspace=ctx.workspace, viewer=viewer)
             await conn.execute("UPDATE tasks SET done_at=%s WHERE id=%s", (NOW - timedelta(hours=1), row["id"]))
-    results = []
-    for name in ("digest_snapshot", "asks_digest"):
-        response = await rpc(token, "tools/call", {"name": name, "arguments": {}})
-        result = read_result(response.json()["result"])
-        assert result["decision"] == "allow"
-        results.append(snapshot_data(result["result"]))
-    assert results[0] == results[1]
-    assert len(results[0]["finished"]) == 5 and results[0]["finished_total"] == 21
-    assert all(item["title"] == "Complete example title " * 20 for item in results[0]["finished"])
-    for name, args in (("digest_snapshot", {"person": "ben"}), ("lanes_attention", {})):
+    response = await rpc(token, "tools/call", {"name": "digest_snapshot", "arguments": {}})
+    result = read_result(response.json()["result"])
+    assert result["decision"] == "allow"
+    data = snapshot_data(result["result"])
+    assert len(data["finished"]) == 5 and data["finished_total"] == 21
+    assert all(item["title"] == "Complete example title " * 20 for item in data["finished"])
+    for name, args in (("digest_snapshot", {"person": "ben"}), ("asks_digest", {}), ("lanes_attention", {})):
         response = await rpc(token, "tools/call", {"name": name, "arguments": args})
         assert read_result(response.json()["result"])["decision"] == "deny"
 

@@ -7,7 +7,7 @@ from illo.ledger import asks, lanes, people, rules
 from tests.tool_results import read_result
 
 
-@pytest.mark.parametrize("tool", ["asks_get", "asks_list", "rules_list", "asks_digest"])
+@pytest.mark.parametrize("tool", ["asks_get", "asks_list", "rules_list", "digest_snapshot"])
 async def test_rule_03_private_read_requires_approval_for_shared_write(app, rpc, rpc_token, tool):
     ctx = app.state.ctx
     run, token = rpc_token

@@ -52,6 +52,13 @@ async def setup(ctx):
                 FROM memory_changes m JOIN runs r ON r.id=m.run_id JOIN events e ON e.id=r.event_id
                 WHERE m.slack_ts IS NULL AND m.state='saved' AND e.channel IN ('slack','mcp')
                 AND e.status='handled' AND m.created_at > now() - interval '7 days'""")
+            pending = await all_rows(conn, """SELECT m.*,p.key AS owner_key
+                FROM memory_changes m JOIN people p ON p.id=m.person_id
+                WHERE m.state='pending' AND m.slack_ts IS NULL AND p.active
+                  AND m.created_at > now() - interval '7 days'
+                ORDER BY m.id FOR UPDATE OF m SKIP LOCKED""")
+            for row in pending:
+                await buttons.send_pending(ctx, conn, row, row["owner_key"])
         for row in events:
             event = InboundEvent(channel=row["channel"], external_id=row["external_id"], kind=row["kind"],
                 payload=row["payload"].get("payload", {}), reply_to=row["payload"].get("reply_to"))
