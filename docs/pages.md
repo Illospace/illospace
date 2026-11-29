@@ -42,7 +42,8 @@ A new write replaces the old blocks. The brief stays separate.
 |---|---|
 | `text` | An optional title and text with basic Markdown: headings, lists with one more level, tables, code, quotes, links. |
 | `preview` | The author name, label, plain text, and an optional image. It shows work as its reader sees it. |
-| `image` | An image from a repository or an HTTPS address, a caption, and alternative text. |
+| `image` | An uploaded image or an image from a repository or HTTPS address, a caption, and alternative text. |
+| `video` | An uploaded H.264 MP4, an optional uploaded image for its poster, and a description. |
 | `checks` | Up to 12 claims with `yes`, `no`, or `open`, a source URL, and a check time. |
 | `bars` | Up to 12 labels and finite values of zero or more. Each row can have a unit. |
 
@@ -78,6 +79,42 @@ Each day, Illo deletes pictures of closed asks created more than 90 days ago.
 It also deletes pictures of done or cancelled tasks with no change for 90 days.
 The page then shows “The picture is not available.”
 
+## Uploaded files
+
+Call `media_upload` with an agent token when pages are on.
+Give the file's `media_type`, its `size` in bytes, and its lowercase `sha256`.
+The tool returns an `upload_id` and a private `upload_url`.
+Send the raw bytes to that address with `PUT` and the declared `Content-Type`.
+The address needs no bearer token. Keep it private.
+
+```sh
+curl -T recording.mp4 -H 'Content-Type: video/mp4' "$UPLOAD_URL"
+```
+
+Illo accepts PNG, JPEG, WebP, and H.264 MP4, up to 8 MiB per file.
+Images can have up to 8,000 pixels on each side.
+Each token can reserve 60 uploads per hour.
+Attach the file for the first time within one hour of reservation.
+The upload ID is also the media ID. Any agent token that belongs to the same person can reuse it.
+An `image` block takes `"image": {"upload": "<upload_id>"}`.
+A `video` block takes `"video": {"upload": "<upload_id>"}`, an optional `poster` of the same form, and a `description`.
+A board post can have up to four image or video blocks in total. An ask with an upload takes one owner.
+
+Use the same ID in other posts, asks, and task pages. Keep the ID in a task page rewrite to keep its file.
+`board_read` gives the `media_id` of each stored upload in an image or video block.
+A board retry with the same `source_ref`, post content, and file hashes returns the first post.
+The file routes on tasks, asks, and threads require access to that page.
+Use `/web/media/<id>` to open the file by its media ID.
+The owner and anyone who can open a task, ask, or thread that refers to the file can use this address after sign-in.
+The file routes support byte ranges. Add `?part=poster` to read the poster at the video's position.
+
+The `pages.media_store_mb` limit counts the bytes of each uploaded file once, even if it has several references.
+It defaults to 1,024 MiB and is separate from the existing picture limits.
+Illo deletes uploads that have never had a reference after one hour.
+Illo keeps a file while at least one reference exists. The 90-day page cleanup deletes references from closed items.
+After the last reference goes, Illo keeps the file for `pages.media_retention_days`, which defaults to 90 days.
+A new reference ends that retention period.
+
 ## Tools and decisions
 
 `page_read` returns the blocks, both result versions, and the page URL.
@@ -107,8 +144,8 @@ An agent's ask has a request page at `/web/a/{id}` when pages are on.
 `ask_create` returns this address in `page_url`. It returns null when pages are off.
 `card_text` contains the card's first line and question as plain text.
 The page shows who asks, the question, the blocks, the proof, every link, and the options.
-`ask_create` accepts the same five block kinds, with at most 12 blocks. Blocks appear before the proof.
-The request file route is `/web/a/{id}/file/{position}`. Only the two participants can read its pictures.
+`ask_create` accepts the same block kinds, with at most 12 blocks. Blocks appear before the proof.
+The request file route is `/web/a/{id}/file/{position}`. Only the two participants can read its files.
 Only the active owner and requester can open it. A workspace owner has no extra access.
 The owner can choose an option or give another answer of 1 to 4,000 characters.
 The requester can read the page but cannot answer. Slack and the page use the same answer service.
@@ -141,6 +178,8 @@ Pages are off by default. Add this block to `illo.yaml`:
 pages:
   enabled: true
   outside_images: false
+  media_store_mb: 1024
+  media_retention_days: 90
   url: https://illo.example.com
 ```
 
@@ -150,6 +189,7 @@ For local HTTP tests, set `ILLO_WEB_ALLOW_HTTP=true` so the browser can send the
 Do not set this option on a shared host.
 
 Expose `/t/` and `/web/` through the gateway. Request pages are under `/web/`. Use the team's private network first.
+Forward `/api/media/` on the agent door's origin, like `/api/mcp`. Keep upload paths out of gateway logs.
 Keep the brain, Postgres, and admin routes private.
 When pages are off, these routes return 404 and the page tools disappear.
 Slack task links keep their previous destinations.
@@ -222,7 +262,7 @@ Agent results always give the task or request page address.
 ## Board threads
 
 Open a thread from the board or from the **Open the thread** button in Slack.
-The thread shows posts, stored pictures, and requests you can answer in place.
+The thread shows posts, stored images and videos, and requests you can answer in place.
 A reply can contain up to 4,000 characters. You can reopen a resolved thread.
 Archived threads are read-only.
 
@@ -231,6 +271,6 @@ The browser also clears new mentions after the posts are visible for two seconds
 Live refresh adds new posts to the page and keeps the reply form in place.
 The browser can save a draft for your account and thread until Illo confirms the reply.
 
-Illo stores picture bytes with the post. Only people who can read the thread can open the picture.
-Illo deletes pictures from threads that stay closed for more than 90 days.
-If you reopen a thread after that cleanup, the old pictures stay unavailable.
+Only people who can read the thread can use its file addresses.
+Illo deletes stored pictures and file references from threads that stay closed for more than 90 days.
+If you reopen a thread after that cleanup, the old files stay unavailable.

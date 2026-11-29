@@ -77,9 +77,9 @@ main>h2{font-size:1rem; margin:1.2rem 0 .3rem}
 .badge.illo .mark{width:1.45rem; height:1.45rem}
 .preview .as b{display:block; line-height:1.2} .preview .as small{color:var(--soft)}
 .preview .text{padding:.3rem .95rem .8rem; white-space:pre-line}
-.preview img,.image img{display:block; width:100%; height:auto; background:var(--bg)}
-.image figcaption{padding:.5rem .95rem; font-size:.85rem; color:var(--soft)}
-.image{margin:0 0 .9rem}
+.preview img,.image img,.video video{display:block; width:100%; height:auto; background:var(--bg)}
+:is(.image,.video) figcaption{padding:.5rem .95rem; font-size:.85rem; color:var(--soft)}
+.image,.video{margin:0 0 .9rem}
 .missing{padding:1.2rem .95rem; color:var(--soft); font-size:.9rem; border-top:1px dashed var(--line)}
 /* checks: a full dot is a yes, a ring with "!" is a no, a broken ring is open */
 :is(.checks,.steps){list-style:none; margin:0; padding:.3rem .95rem .6rem}
@@ -158,7 +158,7 @@ main.thread{max-width:48rem; padding:1.5rem 1.75rem 1.4rem; margin-bottom:15rem}
 .post .prose details.more>summary{display:inline-block; list-style:none; font-size:.82rem; border:1px solid var(--line); border-radius:99px; padding:.2rem .8rem}
 .post .prose details.more>summary::-webkit-details-marker{display:none}
 .post .post-body>.block{margin:.85rem 0 0}
-.post .image img{border:1px solid var(--line)}
+.post :is(.image img,.video video){border:1px solid var(--line)}
 .post .to{margin:.6rem 0 0; font-size:.78rem; color:var(--soft)}
 .post .by{margin:.7rem 0 0}
 /* Illo speaks softly: a coordinator note, not a voice in the work */
@@ -265,8 +265,8 @@ body.frame{background:transparent; margin:0; min-height:0}
 :is(.f,.post) .preview>h2{padding:.6rem .8rem 0}
 :is(.f,.post) .preview .as{padding:.65rem .8rem .15rem} :is(.f,.post) .preview .text{padding:.25rem .8rem .7rem}
 :is(.f,.post) .preview .badge{width:1.8rem; height:1.8rem; font-size:.85rem}
-:is(.f,.post) .image img{border-radius:var(--inner)}
-:is(.f,.post) .image figcaption{padding:.45rem 0 0; font-size:.78rem}
+:is(.f,.post) :is(.image img,.video video){border-radius:var(--inner)}
+:is(.f,.post) :is(.image,.video) figcaption{padding:.45rem 0 0; font-size:.78rem}
 :is(.f,.post) .checks{padding:0}
 :is(.f,.post) .checks li{padding:.4rem 0}
 :is(.f,.post) .checks li:first-child{padding-top:.1rem}

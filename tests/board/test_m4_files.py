@@ -4,11 +4,11 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from psycopg.errors import CheckViolation
+from psycopg.errors import CheckViolation, ForeignKeyViolation
 from psycopg.types.json import Jsonb
 
 from illo.db import migrate, one
-from illo.ledger import asks, board, people
+from illo.ledger import asks, board, people, tokens
 from illo.tasks.pages import images, outside
 from tests.asks.test_block_pictures import BLOCK, PNG
 from tests.asks.test_block_pictures import picture_transport as picture_transport
@@ -17,13 +17,15 @@ from tests.board.test_board import TICKET
 MIGRATIONS = Path(__file__).resolve().parents[2] / 'illo/migrations'
 ADD = '1904_board_files.sql'
 VALIDATE = '1905_board_files_validate.sql'
+MEDIA = '1806_page_media.sql'
+PARTS = '1912_board_file_parts.sql'
 LINKS = {'kind': 'links', 'items': [{'title': 'Report', 'url': 'https://example.com/report'}]}
 MIRROR = {'kind': 'image', 'image': {'repo': 'example/project', 'ref': 'main', 'path': 'picture.png'}}
 
 
 async def test_m4_upgrade_and_m3_writes(pool, tmp_path):
     for file in MIGRATIONS.glob('*.sql'):
-        if file.name < ADD:
+        if file.name < ADD and file.name != MEDIA:
             (tmp_path / file.name).symlink_to(file)
     async with pool.connection() as conn:
         try:
@@ -46,15 +48,44 @@ async def test_m4_upgrade_and_m3_writes(pool, tmp_path):
             check = """SELECT convalidated FROM pg_constraint
                 WHERE conrelid='page_files'::regclass AND conname='page_files_one_owner'"""
             assert (await one(conn, check))['convalidated'] is False
-            await outside.replace(conn, [(0, 'image/png', PNG)], board_post_id=post['id'])
+            await conn.execute("""INSERT INTO page_files(board_post_id,position,media_type,data)
+                VALUES (%s,0,'image/png',%s)""", (post['id'], PNG))
             await conn.commit()
             (tmp_path / VALIDATE).symlink_to(MIGRATIONS / VALIDATE)
             assert await migrate(conn, tmp_path) == [VALIDATE]
             assert (await one(conn, check))['convalidated'] is True
 
-            # The previous release takes this migration path and writes the original two owners.
+            for path in (MEDIA, PARTS):
+                (tmp_path / path).symlink_to(MIGRATIONS / path)
+            assert await migrate(conn, tmp_path) == [MEDIA, PARTS]
+            assert (await one(conn, 'SELECT part,media_id FROM page_files WHERE board_post_id=%s',
+                              (post['id'],))) == {'part': 0, 'media_id': None}
+            key = await tokens.create(conn, person['id'], 'Acme agent', ['agent'])
+            token = await tokens.verify(conn, key)
+            record = await one(conn, """INSERT INTO media_uploads
+                (public_id,key_hash,person_id,token_id,media_type,size,sha256,data,expires_at,uploaded_at,referenced_at)
+                VALUES ('upl_acme_fixture_poster','test-hash',%s,%s,'image/png',6,'test-sha',%s,now(),now(),now())
+                RETURNING id""", (person['id'], token['id'], b'Poster'))
+            await conn.execute("""INSERT INTO page_files(board_post_id,position,part,media_type,media_id)
+                VALUES (%s,0,1,'image/png',%s)""", (post['id'], record['id']))
+            await conn.execute('DELETE FROM tokens WHERE id=%s', (token['id'],))
+            assert await one(conn, 'SELECT 1 FROM media_uploads WHERE id=%s AND token_id IS NULL', (record['id'],))
+            assert (await outside.read(conn, 0, part=1, board_post_id=post['id']))['data'] == b'Poster'
+            for data, media_id in ((None, None), (PNG, record['id'])):
+                with pytest.raises(CheckViolation):
+                    async with conn.transaction():
+                        await conn.execute("""INSERT INTO page_files(board_post_id,position,media_type,data,media_id)
+                            VALUES (%s,1,'image/png',%s,%s)""", (post['id'], data, media_id))
+            with pytest.raises(ForeignKeyViolation):
+                async with conn.transaction():
+                    await conn.execute('DELETE FROM media_uploads WHERE id=%s', (record['id'],))
+            await conn.commit()
+
+            # The previous release writes files without the new columns.
             (tmp_path / ADD).unlink()
             (tmp_path / VALIDATE).unlink()
+            (tmp_path / MEDIA).unlink()
+            (tmp_path / PARTS).unlink()
             assert await migrate(conn, tmp_path) == []
             await conn.execute('DELETE FROM page_files WHERE task_id=%s OR ask_id=%s', (task['id'], ask['id']))
             await conn.execute(old_write, (task['id'], None, 'image/png', b'Task picture'))
@@ -67,7 +98,8 @@ async def test_m4_upgrade_and_m3_writes(pool, tmp_path):
                 async with conn.transaction():
                     await conn.execute(old_write, (None, None, 'image/png', PNG))
             await conn.execute('DELETE FROM board_posts WHERE id=%s', (post['id'],))
-            assert not await outside.positions(conn, board_post_id=post['id'])
+            assert not await outside.file_info(conn, 0, part=0, board_post_id=post['id'])
+            assert await one(conn, 'SELECT 1 FROM media_uploads WHERE id=%s', (record['id'],))
         finally:
             await conn.rollback()
             await conn.execute('RESET search_path')

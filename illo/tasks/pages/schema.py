@@ -41,6 +41,13 @@ class ImageUrl(Arguments):
         return value
 
 
+UPLOAD_ID_PATTERN = r"^upl_[A-Za-z0-9_-]{16,64}$"
+
+
+class Upload(Arguments):
+    upload: str = Field(pattern=UPLOAD_ID_PATTERN)
+
+
 class Text(Arguments):
     kind: Literal["text"]
     title: str = Field(default="", max_length=80)
@@ -62,9 +69,17 @@ class Preview(TextPreview):
 class Image(Arguments):
     kind: Literal["image"]
     title: str = Field(default="", max_length=80)
-    image: ImageRef | ImageUrl
+    image: ImageRef | ImageUrl | Upload
     caption: str = Field(default="", max_length=200)
     alt: str = Field(default="", max_length=200)
+
+
+class Video(Arguments):
+    kind: Literal["video"]
+    title: str = Field(default="", max_length=80)
+    video: Upload
+    poster: Upload | None = None
+    description: str = Field(min_length=1, max_length=500)
 
 
 class Check(Arguments):
@@ -101,7 +116,7 @@ class Bars(Arguments):
     rows: list[Bar] = Field(min_length=1, max_length=12)
 
 
-Block = Annotated[Text | Preview | Image | Checks | Bars, Field(discriminator="kind")]
+Block = Annotated[Text | Preview | Image | Video | Checks | Bars, Field(discriminator="kind")]
 
 
 class Read(Arguments):
