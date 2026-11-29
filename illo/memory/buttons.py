@@ -8,7 +8,7 @@ from illo.db import one
 from illo.ledger import audit, kv, people, sensors
 from illo.memory import files, saves
 from illo.notes.files import file_path
-from illo.slackapi import dm_person
+from illo.slackapi import dm_person, post_message
 from illo.tools.registry import Refusal
 
 CORRECT = "Tell me what is wrong, in this thread. I correct it."
@@ -59,9 +59,14 @@ async def send_pending(ctx, conn, row, owner_key):
 async def notice(ctx, conn, row, channel, thread):
     text, blocks = card(row)
     try:
-        sent = await ctx.slack_client.chat_postMessage(
-            channel=channel, thread_ts=thread, text=escape(text), blocks=blocks,
-            unfurl_links=False, unfurl_media=False,
+        sent = await post_message(
+            ctx,
+            channel,
+            escape(text),
+            thread_ts=thread,
+            blocks=blocks,
+            unfurl_links=False,
+            unfurl_media=False,
         )
     except Exception:
         await sensors.error(conn, "memory", "The memory is saved. The notice could not be sent.")
@@ -80,8 +85,12 @@ async def edit(ctx, conn, row, text, *, controls=False):
 
 
 async def reply(ctx, row, text):
-    await ctx.slack_client.chat_postMessage(channel=row["slack_channel"],
-        thread_ts=row["thread_ts"] or row["slack_ts"], text=text)
+    await post_message(
+        ctx,
+        row["slack_channel"],
+        text,
+        thread_ts=row["thread_ts"] or row["slack_ts"],
+    )
 
 
 async def authorized(conn, row, person):

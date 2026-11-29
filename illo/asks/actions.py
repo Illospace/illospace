@@ -20,10 +20,10 @@ def in_card_dm(person, action, row):
 
 
 async def thread_notice(ctx, row, text):
+    from illo.slackapi import post_message
+
     if ctx.slack_client and row.get("slack_channel") and row.get("slack_ts"):
-        await ctx.slack_client.chat_postMessage(
-            channel=row["slack_channel"], thread_ts=row["slack_ts"], text=text
-        )
+        await post_message(ctx, row["slack_channel"], text, thread_ts=row["slack_ts"])
 
 
 def exact_pattern(question):

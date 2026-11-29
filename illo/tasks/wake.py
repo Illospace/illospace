@@ -1,12 +1,12 @@
 """Deliver committed wake events. A failed delivery keeps its retry record."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from illo.connectors.http import private_http_logs
-from illo.connectors.store import vault
+from illo.connectors.wake_http import load_wake_secret, post_webhook
 from illo.db import all_rows, one
 from illo.ledger import tasks
 from illo.tasks.connectors import WakeResult, wake_types
@@ -14,28 +14,26 @@ from illo.tasks.connectors import WakeResult, wake_types
 
 async def send_webhook(ctx, conn, task, agent, reason, event):
     config = agent.wake
-    if not config.secret:
-        return WakeResult(False, "The wake secret is missing or cannot be read.")
-    try:
-        token = await vault(ctx).get(conn, config.secret)
-    except ValueError:
-        token = None
+    token = await load_wake_secret(ctx, conn, config.secret)
     if not token:
         return WakeResult(False, "The wake secret is missing or cannot be read.")
-    payload = {"event": reason, "task": task["id"], "event_id": str(event["id"]),
-               "text": f"Read task {task['id']}."}
+    body = json.dumps(
+        {
+            "event": reason,
+            "task": task["id"],
+            "event_id": str(event["id"]),
+            "text": f"Read task {task['id']}.",
+        }
+    ).encode()
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
     for _ in range(2):
         try:
-            with private_http_logs():
-                async with asyncio.timeout(10):
-                    async with httpx.AsyncClient(timeout=10, trust_env=False, follow_redirects=False,
-                                                 transport=getattr(ctx, "wake_transport", None)) as client:
-                        async with client.stream("POST", str(config.url), json=payload,
-                                headers={"Authorization": "Bearer " + token}) as response:
-                            status = response.status_code
+            status = await post_webhook(ctx, str(config.url), body, headers, timeout_s=10)
             if 200 <= status < 300:
                 return WakeResult(True, "The holder received the task notice.")
             text = f"The wake endpoint returned status {status}."
+        except (ValueError, httpx.InvalidURL):
+            return WakeResult(False, "The wake address or redirect is not allowed.", retry=False)
         except (httpx.HTTPError, TimeoutError):
             text = "The wake endpoint did not answer."
     return WakeResult(False, text)

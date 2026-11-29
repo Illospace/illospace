@@ -44,6 +44,77 @@ class ActionRouter:
         return False
 
 
+async def post_message(
+    ctx,
+    channel: str,
+    text: str,
+    *,
+    thread_ts: str | None = None,
+    blocks: list | None = None,
+    client_msg_id: str | None = None,
+    metadata: dict | None = None,
+    unfurl_links: bool | None = None,
+    unfurl_media: bool | None = None,
+) -> dict | None:
+    """Post one Slack message through `ctx.slack_client`, passing only provided fields."""
+    if not ctx.slack_client or not channel:
+        return None
+    fields: dict[str, Any] = {}
+    if thread_ts is not None:
+        fields["thread_ts"] = thread_ts
+    if blocks is not None:
+        fields["blocks"] = blocks
+    if client_msg_id is not None:
+        fields["client_msg_id"] = client_msg_id
+    if metadata is not None:
+        if not channel.startswith("D"):
+            return None
+        fields["metadata"] = metadata
+    if unfurl_links is not None:
+        fields["unfurl_links"] = unfurl_links
+    if unfurl_media is not None:
+        fields["unfurl_media"] = unfurl_media
+    return await ctx.slack_client.chat_postMessage(channel=channel, text=text, **fields)
+
+
+async def dm_open_and_post(
+    ctx,
+    person: dict | None,
+    text: str,
+    *,
+    blocks: list | None = None,
+    client_msg_id: str | None = None,
+    metadata: dict | None = None,
+    channel: str | None = None,
+    unfurl_links: bool | None = None,
+    unfurl_media: bool | None = None,
+) -> dict | None:
+    """Open (or reuse) a person's DM channel and send one message. Returns `{channel, ts}` or None."""
+    if not ctx.slack_client or not person or not person.get("slack_id"):
+        return None
+    if channel is None:
+        opened = await ctx.slack_client.conversations_open(users=person["slack_id"])
+        channel = opened["channel"]["id"]
+    if metadata is not None:
+        if not channel.startswith("D"):
+            return None
+        if unfurl_links is None:
+            unfurl_links = False
+        if unfurl_media is None:
+            unfurl_media = False
+    sent = await post_message(
+        ctx,
+        channel,
+        text,
+        blocks=blocks if blocks else None,
+        client_msg_id=client_msg_id,
+        metadata=metadata,
+        unfurl_links=unfurl_links,
+        unfurl_media=unfurl_media,
+    )
+    return {"channel": channel, "ts": sent["ts"]} if sent else None
+
+
 async def dm_person(ctx, person_key: str, text: str, blocks: list | None = None) -> dict | None:
     """Send a DM to a team member. Return {channel, ts}, or None when it cannot be sent."""
     if not ctx.slack_client:
@@ -52,9 +123,6 @@ async def dm_person(ctx, person_key: str, text: str, blocks: list | None = None)
         person = await people.get(conn, person_key)
     if not person or not person.get("slack_id") or not person.get("active", True):
         return None
-    opened = await ctx.slack_client.conversations_open(users=person["slack_id"])
-    channel = opened["channel"]["id"]
-    sent = await ctx.slack_client.chat_postMessage(
-        channel=channel, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False
+    return await dm_open_and_post(
+        ctx, person, text, blocks=blocks, unfurl_links=False, unfurl_media=False
     )
-    return {"channel": channel, "ts": sent["ts"]}

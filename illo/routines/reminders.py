@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from illo.asks.service import is_live, message_id
 from illo.ledger import ask_workflow as ledger
+from illo.slackapi import post_message
 
 REMINDER = "This still waits for you. The agent cannot continue without it."
 
@@ -22,10 +23,11 @@ async def remind(ctx):
                 or (ask["expires_at"] and ask["expires_at"] <= datetime.now(UTC))
             ):
                 continue
-            await ctx.slack_client.chat_postMessage(
-                channel=ask["slack_channel"],
+            await post_message(
+                ctx,
+                ask["slack_channel"],
+                REMINDER,
                 thread_ts=ask["slack_ts"],
-                text=REMINDER,
                 client_msg_id=message_id("reminder", ask["id"]),
             )
             await ledger.mark_reminded(conn, ask["id"])

@@ -20,7 +20,11 @@ BUILD = tasks.Viewer("ada", "agent:build")
 
 
 @pytest.fixture
-async def ctx(app):
+async def ctx(app, monkeypatch):
+    async def resolve(host, port):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr("illo.connectors.addresses.resolve_public", resolve)
     ctx = app.state.ctx
     ctx.workspace = ctx.workspace.model_copy(deep=True)
     ctx.workspace.config.tasks.wait_check = False
@@ -501,3 +505,25 @@ async def test_final_failure_keeps_a_new_question_recipient(ctx):
     for seconds in (0, 20, 40):
         await wake.tick(ctx, datetime.now(UTC) + timedelta(seconds=seconds))
     assert (await record(ctx, row["id"]))[0]["waits_for"] == "person:ben"
+
+
+async def test_webhook_rejects_private_ip_and_redirect_without_retry(ctx):
+    calls = await setup_webhook(ctx, 302)
+    row = await make(ctx, holder="agent:build")
+    await wake.tick(ctx)
+    current, events = await record(ctx, row["id"])
+    assert len(calls) == 1
+    assert current["waits_for"] == "person:ada"
+    assert events[-1]["kind"] == "wake_failed" and events[-1]["data"]["final"]
+    assert "not allowed" in events[-1]["text"]
+
+    calls = await setup_webhook(ctx, 200)
+    ctx.workspace.agents[0].wake = WebhookConfig(url="https://127.0.0.1/wake", secret="wake-token")
+    row2 = await make(ctx, holder="agent:build")
+    await wake.tick(ctx)
+    current2, events2 = await record(ctx, row2["id"])
+    assert not calls
+    assert current2["waits_for"] == "person:ada"
+    assert events2[-1]["kind"] == "wake_failed" and events2[-1]["data"]["final"]
+    assert "not allowed" in events2[-1]["text"]
+

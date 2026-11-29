@@ -186,3 +186,42 @@ async def test_asks_reassign_refuses_unrelated_caller(app, rpc, rpc_token):
     denied = await call(rpc, token, "asks_reassign", {"id": row["id"], "owner": "ada"})
     assert denied["decision"] == "deny"
 
+
+async def test_asks_create_in_team_channel_attributes_requester_person(app, rpc):
+    from illo.db import one
+
+    ctx = app.state.ctx
+    async with ctx.pool.connection() as conn:
+        ada = await people.get(conn, "ada")
+        event = await one(
+            conn,
+            """INSERT INTO events (channel, external_id, kind, payload)
+            VALUES ('slack', 'team-ask-attr', 'message', jsonb_build_object('task_actor', 'ada'))
+            RETURNING id""",
+        )
+        run = await runs.create(
+            conn,
+            event_id=event["id"],
+            principal="team",
+            person_id=None,
+            profile="team_channel",
+            tainted=False,
+            provider="fake",
+            tool_limit=12,
+            model="fake",
+        )
+        token = await runs.mint_token(conn, run["id"], 60)
+    created = await call(
+        rpc,
+        token,
+        "asks_create",
+        {"owner": "ben", "question": "Can you review PR #42?"},
+    )
+    assert created["decision"] == "allow"
+    async with ctx.pool.connection() as conn:
+        row = await one(
+            conn, "SELECT requester_person_id FROM asks WHERE id=%s", (created["result"]["ask_id"],)
+        )
+    assert row["requester_person_id"] == ada["id"]
+
+

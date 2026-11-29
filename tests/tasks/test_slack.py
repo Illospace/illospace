@@ -4,7 +4,7 @@
 from illo.channels.slack import tasks as surface
 from illo.db import all_rows, one
 from illo.gateway import InboundEvent
-from illo.ledger import kv, people, tasks
+from illo.ledger import people, tasks
 from illo.workspace import TaskList
 
 ADA = tasks.Viewer("ada", "person:ada", human=True)
@@ -31,7 +31,7 @@ async def test_lazy_thread_card_and_done(app, slack_client):
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
         row = await tasks.get(conn, row["id"], viewer=ADA)
-        card = await kv.get(conn, f"task:card:{row['id']}")
+        card = (await surface._state(conn, row["id"]))["card"]
         ada = await people.get(conn, "ada")
         ben = await people.get(conn, "ben")
     assert row["slack_channel"].startswith("D") and row["slack_ts"] and card
@@ -57,7 +57,7 @@ async def test_send_back_asks_for_reason(app):
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
         row = await tasks.get(conn, row["id"], viewer=ADA)
-        card = await kv.get(conn, f"task:card:{row['id']}")
+        card = (await surface._state(conn, row["id"]))["card"]
         ada = await people.get(conn, "ada")
     await surface.handle(ctx, ada, {"action_id": f"task:{row['id']}:back", "channel": row["slack_channel"], "message_ts": card["ts"]})
     event = InboundEvent(channel="slack", external_id="task-back-1", kind="dm", sender=ada["slack_id"], text="Use the shorter version.", reply_to=row["slack_ts"], payload={"channel_id": row["slack_channel"], "thread_ts": row["slack_ts"]})
@@ -79,12 +79,12 @@ async def test_slack_failure_keeps_change_and_retry(app, slack_client, monkeypat
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
         assert (await tasks.get(conn, row["id"], viewer=ADA))["state"] == "review"
-        assert await kv.get(conn, f"task:pending:{row['id']}")
+        assert (await surface._state(conn, row["id"]))["pending_event_id"] is not None
         assert (await one(conn, "SELECT * FROM sensors WHERE key='tasks:slack'"))["last_error_at"]
     monkeypatch.setattr(slack_client, "chat_postMessage", real)
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
-        assert not await kv.get(conn, f"task:pending:{row['id']}")
+        assert (await surface._state(conn, row["id"]))["pending_event_id"] is None
         assert (await tasks.get(conn, row["id"], viewer=ADA))["slack_ts"]
 
 
@@ -128,12 +128,15 @@ async def test_new_event_during_delivery_keeps_pending_key(app, slack_client, mo
     original = surface._thread
     async def changed_marker(app_ctx, conn, task, entry, person):
         task = await original(app_ctx, conn, task, entry, person)
-        await kv.set(conn, f"task:pending:{task['id']}", {"event": 999999})
+        await conn.execute(
+            "UPDATE task_slack_state SET pending_event_id=%s WHERE task_id=%s",
+            (999999, task["id"]),
+        )
         return task
     monkeypatch.setattr(surface, "_thread", changed_marker)
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
-        assert await kv.get(conn, f"task:pending:{row['id']}") == {"event": 999999}
+        assert (await surface._state(conn, row["id"]))["pending_event_id"] == 999999
 
 
 async def test_task_thread_starts_a_run_with_task_context(app, slack_client, fake_brain):
@@ -177,7 +180,7 @@ async def test_other_person_gets_question_and_review_in_their_dm(app, slack_clie
         await tasks.write_result(conn, other["id"], workspace=ctx.workspace, viewer=BUILD, append="A result", message="Please confirm.", returned=True)
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
-        card = await kv.get(conn, f"task:card:{other['id']}")
+        card = (await surface._state(conn, other["id"]))["card"]
         task = await tasks.get(conn, other["id"], viewer=ADA)
         ada = await people.get(conn, "ada")
     assert task["slack_channel"] == "D_U_ACME_BEN"
@@ -215,7 +218,7 @@ async def test_agent_comment_with_only_a_marker_sends_no_message(app, slack_clie
     await surface.tick(ctx)
     assert not any(call["method"] == "chat_postMessage" and not call.get("text") for call in slack_client.calls[before:])
     async with ctx.pool.connection() as conn:
-        assert not await kv.get(conn, f"task:pending:{row['id']}")
+        assert (await surface._state(conn, row["id"]))["pending_event_id"] is None
 
 
 async def test_closed_card_shows_the_newer_return(app, slack_client):
@@ -250,7 +253,7 @@ async def test_review_card_shows_what_the_holder_returned(app, slack_client):
     assert "*The report is ready.* It has four results." in texts
     async with ctx.pool.connection() as conn:
         ada = await people.get(conn, "ada")
-        saved = await kv.get(conn, f"task:card:{row['id']}")
+        saved = (await surface._state(conn, row["id"]))["card"]
     await surface.handle(ctx, ada, {"action_id": f"task:{row['id']}:done", "channel": saved["channel"], "message_ts": saved["ts"]})
     final = [call for call in slack_client.calls if call["method"] == "chat_update" and call.get("blocks")][-1]
     # The closed card keeps the holder's words.

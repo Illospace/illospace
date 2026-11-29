@@ -95,6 +95,36 @@ async def _channel(ctx, conn, row, entry, person):
     return response["channel"]["id"]
 
 
+async def _state(conn, task_id: int) -> dict:
+    return await one(conn, "SELECT * FROM task_slack_state WHERE task_id=%s", (task_id,)) or {
+        "task_id": task_id,
+        "pending_event_id": None,
+        "sent_event_id": 0,
+        "root_text": None,
+        "dm_owner_key": None,
+        "card": None,
+        "channel_notified": False,
+    }
+
+
+async def _set_field(conn, task_id: int, column: str, value) -> None:
+    if column not in {"sent_event_id", "root_text", "dm_owner_key", "card", "channel_notified"}:
+        raise ValueError(f"Unknown task_slack_state column: {column}")
+    encoded = Jsonb(value) if column == "card" else value
+    await conn.execute(
+        f"""INSERT INTO task_slack_state (task_id, {column}) VALUES (%s, %s)
+        ON CONFLICT (task_id) DO UPDATE SET {column} = EXCLUDED.{column}""",
+        (task_id, encoded),
+    )
+
+
+async def _clear_pending(conn, task_id: int, pending_event_id: int | None) -> None:
+    await conn.execute(
+        "UPDATE task_slack_state SET pending_event_id=NULL WHERE task_id=%s AND pending_event_id IS NOT DISTINCT FROM %s",
+        (task_id, pending_event_id),
+    )
+
+
 async def _thread(ctx, conn, row, entry, person):
     if row["slack_channel"] and row["slack_ts"]:
         # Recheck a configured channel before any later post.
@@ -110,13 +140,13 @@ async def _thread(ctx, conn, row, entry, person):
                          (channel, sent["ts"], row["id"])))
     await kv.set(conn, f"slack:thread:{channel}:{sent['ts']}", True)
     if channel.startswith("D"):
-        await kv.set(conn, f"task:dm-owner:{row['id']}", person["key"])
+        await _set_field(conn, row["id"], "dm_owner_key", person["key"])
     return row
 
 
 async def _recipient_channel(ctx, conn, row, person):
     if row["slack_channel"].startswith("D") and person and (
-        await kv.get(conn, f"task:dm-owner:{row['id']}") != person["key"]
+        (await _state(conn, row["id"]))["dm_owner_key"] != person["key"]
     ):
         opened = await ctx.slack_client.conversations_open(users=person["slack_id"])
         return opened["channel"]["id"]
@@ -127,9 +157,12 @@ async def _thread_task(conn, channel, thread):
     row = await one(conn, "SELECT id FROM tasks WHERE slack_channel=%s AND slack_ts=%s", (channel, thread))
     if row:
         return row
-    card = await one(conn, """SELECT key FROM kv WHERE key LIKE 'task:card:%%'
-        AND value->>'channel'=%s AND value->>'ts'=%s""", (channel, thread))
-    return {"id": int(card["key"].rsplit(":", 1)[1])} if card else None
+    card = await one(
+        conn,
+        "SELECT task_id AS id FROM task_slack_state WHERE card->>'channel'=%s AND card->>'ts'=%s",
+        (channel, thread),
+    )
+    return card if card else None
 
 
 HOLD_FOR_PAGE = 360
@@ -177,16 +210,16 @@ async def _returned_words(conn, task_id, returned):
 async def _send(ctx, conn, task_id, reminder_counts=None):
     # This separate connection can see only committed task changes.
     await conn.execute("SELECT pg_advisory_xact_lock(12000002)")
-    pending_version = await kv.get(conn, f"task:pending:{task_id}")
+    state = await _state(conn, task_id)
+    pending_version = state["pending_event_id"]
     row = await one(conn, "SELECT * FROM tasks WHERE id=%s", (task_id,))
     if not row:
-        await conn.execute("DELETE FROM kv WHERE key=%s AND value=%s",
-                           (f"task:pending:{task_id}", Jsonb(pending_version)))
+        await _clear_pending(conn, task_id, pending_version)
         return
     entry = next((entry for entry in ctx.workspace.lists if entry.key == row["list_key"]), None)
     if not entry:
         raise ValueError("The task list is missing.")
-    cursor = await kv.get(conn, f"task:sent:{task_id}") or 0
+    cursor = state["sent_event_id"] or 0
     events = await all_rows(conn, "SELECT * FROM task_events WHERE task_id=%s AND id>%s ORDER BY id", (task_id, cursor))
     target = row["waits_for"] if (row["waits_for"] or "").startswith("person:") else None
     if row["visibility"] == "private":
@@ -216,9 +249,8 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
         row["state"] == "review" and target)
     if not row["slack_ts"] and not needs_person:
         if events:
-            await kv.set(conn, f"task:sent:{task_id}", events[-1]["id"])
-        await conn.execute("DELETE FROM kv WHERE key=%s AND value=%s",
-                           (f"task:pending:{task_id}", Jsonb(pending_version)))
+            await _set_field(conn, task_id, "sent_event_id", events[-1]["id"])
+        await _clear_pending(conn, task_id, pending_version)
         return
     if ctx.workspace.config.pages.enabled:
         from illo.tasks.pages import base_url, person_path, url
@@ -228,11 +260,11 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
     row = await _thread(ctx, conn, row, entry, person)
     root_text = ("Task: " + title_link(ctx, row) + " · " + escape(entry.name) + " · "
                  + escape(await holder_name(ctx, conn, row["holder"])) + " · " + escape(state_label(row["state"])))
-    if await kv.get(conn, f"task:root:{task_id}") != root_text:
+    if state["root_text"] != root_text:
         await ctx.slack_client.chat_update(channel=row["slack_channel"], ts=row["slack_ts"], text=root_text)
-        await kv.set(conn, f"task:root:{task_id}", root_text)
+        await _set_field(conn, task_id, "root_text", root_text)
     mention = f"<@{person['slack_id']}> " if person and person["slack_id"] else ""
-    card = await kv.get(conn, f"task:card:{task_id}")
+    card = state["card"]
     returned = next((e for e in reversed(events) if e["kind"] == "returned"), None)
     for event in events:
         if event["kind"] in {"reminded", "wake_failed"} or event["data"].get("escalated") or event["data"].get("notify"):
@@ -301,7 +333,7 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
         card = {"ts": sent["ts"], "message": message, "detail": detail, "channel": delivery_channel,
                 "thread": row["slack_ts"] if delivery_channel == row["slack_channel"] else sent["ts"],
                 "return": returned["id"] if returned else None, "looked": bool(look)}
-        await kv.set(conn, f"task:card:{task_id}", card)
+        await _set_field(conn, task_id, "card", card)
     elif card:
         late = (await _look(conn, task_id, {"id": card["return"]})
                 if row["state"] == "review" and row.get("page_url") and card.get("return") and not card.get("looked")
@@ -309,7 +341,7 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
         if late:
             # The look ended after the card went out. Put its words on the card, and say that the page is ready.
             card = {**card, "message": PAGE_SHOWS, "detail": escape(late["text"]), "looked": True}
-            await kv.set(conn, f"task:card:{task_id}", card)
+            await _set_field(conn, task_id, "card", card)
             await ctx.slack_client.chat_postMessage(channel=card.get("channel", row["slack_channel"]),
                 thread_ts=card.get("thread", row["slack_ts"]),
                 **notice(ctx, row, mention + "The task page now shows the returned work."),
@@ -317,7 +349,7 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
         if returned:
             # A newer return closed before this delivery. The card must show that return, not the old one.
             card = {**card, "message": message, "detail": detail}
-            await kv.set(conn, f"task:card:{task_id}", card)
+            await _set_field(conn, task_id, "card", card)
         proof = await ledger.proof(conn, ctx.workspace, row, ctx)
         final = None if row["state"] == "review" else ("Done." if row["state"] == "done" else "Sent back." if row["state"] in {"todo", "working"} else "Cancelled.")
         await ctx.slack_client.chat_update(channel=card.get("channel", row["slack_channel"]), ts=card["ts"],
@@ -326,22 +358,24 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
     if reminder and reminder_counts is not None:
         reminder_counts[target] += 1
     if events:
-        await kv.set(conn, f"task:sent:{task_id}", events[-1]["id"])
-    await conn.execute("DELETE FROM kv WHERE key=%s AND value=%s",
-                           (f"task:pending:{task_id}", Jsonb(pending_version)))
+        await _set_field(conn, task_id, "sent_event_id", events[-1]["id"])
+    await _clear_pending(conn, task_id, pending_version)
 
 
 async def tick(ctx):
     if not ctx.slack_client:
         return
     async with ctx.pool.connection() as conn:
-        pending = await all_rows(conn, "SELECT key FROM kv WHERE key LIKE 'task:pending:%%' ORDER BY key LIMIT 200")
+        pending = await all_rows(
+            conn,
+            "SELECT task_id FROM task_slack_state WHERE pending_event_id IS NOT NULL ORDER BY task_id LIMIT 200",
+        )
     reminder_counts = Counter()
     sent = 0
     for value in pending:
         if sent >= 50:
             break
-        task_id = int(value["key"].rsplit(":", 1)[1])
+        task_id = value["task_id"]
         try:
             async with ctx.pool.connection() as conn:
                 # A card that waits for its page costs one read. It must not take a place from another task.
@@ -352,8 +386,8 @@ async def tick(ctx):
                 await sensors.error(conn, "slack:channel-name", str(exc))
                 await sensors.error(conn, "tasks:slack", str(exc))
                 row = await one(conn, "SELECT created_by,list_key FROM tasks WHERE id=%s", (task_id,))
-                notice = f"task:channel-notice:{task_id}"
-                if row and row["created_by"].startswith("person:") and not await kv.get(conn, notice):
+                state = await _state(conn, task_id)
+                if row and row["created_by"].startswith("person:") and not state["channel_notified"]:
                     person = await people.get(conn, row["created_by"][7:])
                     if person and person["slack_id"]:
                         try:
@@ -362,7 +396,7 @@ async def tick(ctx):
                         except Exception:
                             pass
                         else:
-                            await kv.set(conn, notice, True)
+                            await _set_field(conn, task_id, "channel_notified", True)
         except Exception:
             async with ctx.pool.connection() as conn:
                 await sensors.error(conn, "tasks:slack", "A task message waits for a Slack retry.")
@@ -383,7 +417,7 @@ async def handle(ctx, person, action):
     async with ctx.pool.connection() as conn:
         await conn.execute("SELECT pg_advisory_xact_lock(12000001)")
         row = await ledger.get(conn, task_id, viewer=viewer, lock=True)
-        card = await kv.get(conn, f"task:card:{task_id}")
+        card = (await _state(conn, task_id))["card"]
         if not row or row["state"] != "review" or not card or not await _can_review(conn, ctx.workspace, row, person):
             return
         if action.get("channel") != card.get("channel", row["slack_channel"]) or action.get("message_ts") != card["ts"]:
@@ -419,7 +453,7 @@ async def claim_back(ctx, event, authority):
             return None
         viewer = ledger.Viewer(person["key"], "person:" + person["key"], human=True)
         task = await ledger.get(conn, row["id"], viewer=viewer)
-        card = await kv.get(conn, f"task:card:{row['id']}")
+        card = (await _state(conn, row["id"]))["card"]
         pending = await kv.get(conn, f"task:back:{row['id']}:{person['id']}")
         if not task or task["state"] != "review" or not card or pending != card["ts"] or not await _can_review(conn, ctx.workspace, task, person):
             return None

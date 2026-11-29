@@ -24,17 +24,11 @@ ALLOWED_SLACK_SENDERS = {
     # Scheduled routines & owner health watchdog
     "illo/routines/scheduler.py",
     "illo/routines/watchdog.py",
-    # Explicit user tools, approval drafts, button acks, memory/notes, and person-to-person relay
+    # Explicit user tools, approval drafts
     "illo/tools/slack.py",
     "illo/asks/drafts.py",
-    "illo/asks/actions.py",
-    "illo/asks/relay.py",
-    "illo/memory/buttons.py",
     # Gated legacy fallback senders (suppressed whenever board coordinator is active)
-    "illo/asks/service.py",
     "illo/channels/slack/tasks.py",
-    "illo/deep/findings.py",
-    "illo/routines/reminders.py",
 }
 
 

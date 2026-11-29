@@ -84,8 +84,12 @@ async def tick(ctx) -> None:
             log.error("Could not open the requester DM for ask %s", row["id"])
             continue
         try:
-            sent = await ctx.slack_client.chat_postMessage(
-                channel=channel, text=answer_text(row),
+            from illo.slackapi import post_message
+
+            sent = await post_message(
+                ctx,
+                channel,
+                answer_text(row),
                 client_msg_id=message_id("ask-answer", row["id"]),
             )
         except Exception:

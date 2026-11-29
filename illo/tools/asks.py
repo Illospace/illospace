@@ -1,22 +1,22 @@
 """Ask tools use the authenticated person for answers and cancellations."""
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import Field, model_validator
 
-from illo.asks import cards, proof
-from illo.asks.service import is_live, sync_card
+from illo.asks import proof
+from illo.asks import service as asks_service
+from illo.asks.service import is_live
 from illo.board import doors
 from illo.channels.mcp.schemas import check_ask_text
 from illo.db import all_rows, one
 from illo.ledger import ask_workflow as ledger
-from illo.ledger import asks, board, items, lanes, mcp, people
+from illo.ledger import asks, board, lanes, mcp, people
 from illo.tasks import pages
 from illo.tasks.pages import outside
 from illo.tasks.pages.schema import Block
-from illo.tools._comms_guard import contains_secret, has_hidden_format
 from illo.tools._format import Compact, ask, body, data_text, json_text, rows
+from illo.tools._person import run_person_id
 from illo.tools.checks import Decision
 from illo.tools.registry import Arguments, Refusal, Tool
 
@@ -106,43 +106,7 @@ async def asks_get(ctx, args):
 
 
 def date(value):
-    if value is None:
-        return None
-    result = datetime.fromisoformat(value)
-    if result.tzinfo is None:
-        raise ValueError("Use a time with a time zone")
-    return result
-
-
-async def _ensure_saved_visible(conn, proof_dict, *, principal, requester_person_id, targets, share_saved):
-    saved = await proof.saved_items(conn, proof_dict, principal)
-    for ref, item in saved.items():
-        if not item:
-            raise ValueError(f"You cannot see {ref}.")
-        missing_for_target = False
-        for target in targets:
-            if not await items.get(conn, ref, principal="person:" + target["key"]):
-                missing_for_target = True
-                break
-        if missing_for_target:
-            if (
-                share_saved
-                and requester_person_id is not None
-                and item["kind"] == "saved"
-                and item["owner_person_id"] == requester_person_id
-            ):
-                combined = f"{item['title']}\n{item['body']}"
-                if contains_secret(combined) or has_hidden_format(combined):
-                    raise Refusal(
-                        "This saved item cannot be shared automatically because it contains "
-                        "sensitive credentials or hidden control characters."
-                    )
-                published = await items.publish(conn, ref, owner_person_id=requester_person_id)
-                if not published:
-                    raise ValueError(f"The person who must answer cannot see {ref}.")
-            else:
-                raise ValueError(f"The person who must answer cannot see {ref}.")
-    return saved
+    return asks_service.parse_iso_timestamp(value, error_message="Use a time with a time zone")
 
 
 async def asks_create(ctx, args):
@@ -172,11 +136,12 @@ async def asks_create(ctx, args):
         for person in targets:
             if not lane or (lane["visibility"] == "private" and lane["owner_person_id"] != person["id"]):
                 raise ValueError("The lane is not visible to the owner")
-    await _ensure_saved_visible(
+    requester_person_id = await run_person_id(ctx)
+    await asks_service.ensure_saved_visible(
         ctx.conn,
         args["proof"],
         principal=ctx.principal,
-        requester_person_id=ctx.run["person_id"],
+        requester_person_id=requester_person_id,
         targets=targets,
         share_saved=share_saved,
     )
@@ -195,7 +160,7 @@ async def asks_create(ctx, args):
         row = await asks.create(
             ctx.conn,
             owner_person_id=person["id"],
-            requester_person_id=ctx.run["person_id"],
+            requester_person_id=requester_person_id,
             requester_token_id=requester_token_id,
             **args,
         )
@@ -303,78 +268,18 @@ async def _resolve_active_person(conn, value: str) -> dict | None:
 
 
 async def asks_reassign(ctx, args):
-    ask = await board.lock_for_ask(ctx.conn, args["id"])
-    if not ask or not await is_live(ctx.conn, ask):
-        raise ValueError("The ask is no longer open.")
-    if ctx.run["person_id"] not in {ask["owner_person_id"], ask["requester_person_id"]}:
-        raise Refusal("Only the current owner or requester can reassign this ask.")
-    caller = await one(ctx.conn, "SELECT * FROM people WHERE id=%s AND active", (ctx.run["person_id"],))
-    if not caller:
-        raise Refusal("Caller is inactive.")
     new_owner = await _resolve_active_person(ctx.conn, args["owner"])
     if not new_owner:
         raise ValueError("The new owner is missing or inactive.")
-    if new_owner["id"] == ask["owner_person_id"]:
-        return {
-            "reassigned": False,
-            "ask_id": ask["id"],
-            "owner": new_owner["key"],
-            "reason": "already_owner",
-        }
-    if ask["lane_id"]:
-        lane = await lanes.get(ctx.conn, ask["lane_id"], principal=ctx.principal)
-        if not lane or (lane["visibility"] == "private" and lane["owner_person_id"] != new_owner["id"]):
-            raise ValueError("The lane is not visible to the new owner.")
-    await _ensure_saved_visible(
+    return await asks_service.reassign_ask(
+        ctx.app,
         ctx.conn,
-        ask.get("proof") or {},
+        ask_id=args["id"],
+        actor_person_id=ctx.run["person_id"],
+        new_owner=new_owner,
         principal=ctx.principal,
-        requester_person_id=ctx.run["person_id"],
-        targets=[new_owner],
-        share_saved=False,
+        commit_before_slack=False,
     )
-    old_owner_id = ask["owner_person_id"]
-    old_channel, old_ts = ask.get("slack_channel"), ask.get("slack_ts")
-    is_board = await asks.is_board_ask(ctx.conn, ask)
-    board_info = None
-    async with ctx.conn.transaction():
-        if is_board:
-            board_info = await doors.reassign_board_ask(
-                ctx.conn,
-                ctx.app.workspace,
-                ask,
-                old_owner_id=old_owner_id,
-                new_owner=new_owner,
-                caller=caller,
-                slack_connected=bool(ctx.app.slack_client),
-            )
-        updated = await asks.reassign(ctx.conn, ask["id"], new_owner_id=new_owner["id"])
-        if not updated:
-            raise ValueError("The ask is no longer open.")
-    if ctx.app.slack_client and old_channel and old_ts:
-        notice = f"Reassigned to {new_owner['name']}."
-        try:
-            await ctx.app.slack_client.chat_update(
-                channel=old_channel,
-                ts=old_ts,
-                text=notice,
-                blocks=[cards.section(f"Reassigned to *{cards.escape(new_owner['name'])}*.")],
-            )
-        except Exception:
-            pass
-    if not is_board and ctx.app.slack_client:
-        try:
-            await sync_card(ctx.app, ctx.conn, updated)
-        except Exception:
-            pass
-    result = {
-        "reassigned": True,
-        "ask_id": updated["id"],
-        "owner": new_owner["key"],
-    }
-    if board_info:
-        result["thread_id"] = board_info["thread_id"]
-    return result
 
 
 async def asks_cancel_mine(ctx, args):

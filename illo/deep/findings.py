@@ -92,10 +92,13 @@ async def deliver(ctx, conn, row):
         raise Refusal("Slack is not available.")
     channel, thread = await destination(ctx, conn, {**deep, "deliver": target})
     text = await message(ctx, conn, row, channel)
-    sent = await ctx.slack_client.chat_postMessage(
-        channel=channel,
+    from illo.slackapi import post_message
+
+    sent = await post_message(
+        ctx,
+        channel,
+        text,
         thread_ts=thread,
-        text=text,
         blocks=blocks(row, text),
         client_msg_id=message_id("scout", row["id"]),
         unfurl_links=False,
