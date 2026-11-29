@@ -29,7 +29,9 @@ WAITS = """
     SELECT p.id AS post_id, m.recipient_person_id AS person_id, p.at AS since,
            'mention' AS source, 'mention' AS reason
     FROM board_mentions m JOIN board_posts p ON p.id=m.post_id
-    WHERE m.thread_id=b.id AND NOT p.is_human AND p.actor<>'illo' AND p.kind<>'decision_needed'
+    WHERE m.thread_id=b.id AND NOT p.is_human
+      AND (p.actor<>'illo' OR p.provenance->>'via'='board_show')
+      AND p.kind<>'decision_needed'
       AND starts_with(m.target,'person:')
       AND NOT EXISTS (SELECT 1 FROM board_mention_acks a WHERE a.post_id=m.post_id
                       AND a.target=m.target AND a.reader_key=m.target)
@@ -121,8 +123,10 @@ def short_post(workspace, people, post):
 async def read_posts(conn, thread, person, *, after=None, post_id=None):
     return await all_rows(conn, f"""SELECT p.*,
         CASE WHEN r.id IS NOT NULL THEN row_to_json(r) END AS reply,
-        ARRAY(SELECT position FROM page_files WHERE board_post_id=p.id AND part=0) AS files,
-        ARRAY(SELECT position FROM page_files WHERE board_post_id=p.id AND part=1) AS posters,
+        COALESCE((SELECT jsonb_agg(jsonb_build_array(position, item_index))
+                  FROM page_files WHERE board_post_id=p.id AND part=0), '[]'::jsonb) AS files,
+        COALESCE((SELECT jsonb_agg(jsonb_build_array(position, item_index))
+                  FROM page_files WHERE board_post_id=p.id AND part=1), '[]'::jsonb) AS posters,
         EXISTS(SELECT 1 FROM board_mentions m WHERE m.post_id=p.id AND m.recipient_person_id=%(person_id)s
                AND m.target=%(target)s AND NOT EXISTS (SELECT 1 FROM board_mention_acks a
                    WHERE a.post_id=m.post_id AND a.target=m.target AND a.reader_key=m.target)) AS unread
@@ -168,27 +172,32 @@ async def post_html(ctx, post, person, people, *, inline=''):
     label = actor_label(ctx.workspace, people, post)
     who = 'human' if post['is_human'] else label.kind
     kind, post_id = post['kind'], post['id']
+    is_showcase = (post.get('provenance') or {}).get('via') == 'board_show'
     badge = ('<span class="badge illo">' + render.MARK if who == 'illo' else
              ('<span class="badge ring">' if who == 'agent' else '<span class="badge">') + e(label.initial))
-    kind_label = KINDS.get(kind) if who != 'illo' else None
+    kind_label = 'Showcase' if is_showcase else (KINDS.get(kind) if who != 'illo' else None)
+    kind_class = 'showcase' if is_showcase else kind
     at = post['at']
     zone = ZoneInfo(person['timezone'])
     time_label = local_time(at, person) if at.astimezone(zone).date() == datetime.now(zone).date() else render.time(at, person)
-    body = (f'<li class="post {kind} {who}" id="p{post_id}"' + (' data-unread' if post['unread'] else '') + '>'
+    classes = f'post {kind} showcase {who}' if is_showcase else f'post {kind} {who}'
+    body = (f'<li class="{classes}" id="p{post_id}"' + (' data-unread' if post['unread'] else '') + '>'
             + badge + '</span><div class="post-body">'
             + f'<p class="post-head" id="post-{post_id}"><b>{e(label.name)}</b><small>{e(label.subtitle)}</small>')
     if kind_label:
-        body += f'<span class="kind {kind}">{kind_label}</span>'
+        body += f'<span class="kind {kind_class}">{kind_label}</span>'
     body += f'<a class="when" href="#p{post_id}"><time datetime="{at.isoformat()}">{e(time_label)}</time></a></p>'
     if reply := post['reply']:
         body += f'<p class="re"><a href="#p{reply["id"]}">↳ {e(short_post(ctx.workspace, people, reply))}</a></p>'
     body += ask_page.prose(_visible(post['text']))
+    file_set = {(f[0], f[1]) if isinstance(f, (list, tuple)) else (f, 0) for f in post['files']}
+    poster_set = {(f[0], f[1]) if isinstance(f, (list, tuple)) else (f, 0) for f in post['posters']}
     for position, block in enumerate(post['blocks']):
         if block['kind'] == 'preview':
             block = {key: value for key, value in block.items() if key != 'image'}
         body += await render.block_html(ctx, f"{path(post['thread_id'])}/file/{post_id}", position, block,
-                                        person, files=post['files'], posters=post['posters'], repo_images=False)
-    if who != 'illo' and post['mentions']:
+                                        person, files=file_set, posters=poster_set, repo_images=False)
+    if (who != 'illo' or is_showcase) and post['mentions']:
         names = ', '.join(target_label(ctx.workspace, people, target) for target in post['mentions'])
         body += '<p class="to">To ' + e(names) + '</p>'
     return body + inline + '</div></li>'
@@ -429,7 +438,7 @@ async def route(ctx, request, action):
     thread_id = bigint(request.path_params.get('id'))
     post_id = bigint(request.path_params.get('post_id'))
     position = request.path_params.get('position', '')
-    if thread_id is None or (action == 'file' and (post_id is None or not re.fullmatch(r'[0-5]', position))):
+    if thread_id is None or (action == 'file' and (post_id is None or not re.fullmatch(r'([0-9]|1[01])', position))):
         return missing(MISSING)
     token = request.cookies.get(signin.SESSION_COOKIE, '')
     async with ctx.pool.connection() as conn:

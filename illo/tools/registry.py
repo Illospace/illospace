@@ -208,7 +208,10 @@ class Registry:
         return [
             tool.declaration()
             for _, tool in sorted(self.tools.items())
-            if not (tool.name in {"page_read", "page_write"} and not run.get("pages_enabled"))
+            if not (
+                tool.name in {"page_read", "page_write", "media_list", "board_show"}
+                and not run.get("pages_enabled")
+            )
             and not (
                 tool.risk == "send_outside"
                 and run.get("person_id") is None

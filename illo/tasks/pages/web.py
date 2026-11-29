@@ -193,7 +193,15 @@ async def task_page(ctx, request, task_id, *, file_position=None, progress=False
         page = await one(conn, 'SELECT * FROM task_pages WHERE task_id=%s', (task_id,))
         if not page or file_position < 0 or file_position >= len(page['blocks']):
             return missing()
-        image = page['blocks'][file_position].get('image')
+        block = page['blocks'][file_position]
+        image = block.get('image')
+        if block.get('kind') == 'gallery':
+            raw_item = request.query_params.get('item', '0')
+            if re.fullmatch(r'([0-9]|1[01])', raw_item):
+                items = block.get('items') or []
+                idx = int(raw_item)
+                if 0 <= idx < len(items) and items[idx].get('kind') == 'image':
+                    image = items[idx].get('media')
         if not image or 'repo' not in image or request.query_params.get('part') == 'poster':
             return await files.file_response(conn, request, file_position, task_id=task_id) or missing()
         try:
@@ -233,7 +241,7 @@ async def get_media(ctx, request, media_id):
         person = await signin.session(conn, request.cookies.get(signin.SESSION_COOKIE, ''), touch=False)
         if not person:
             return missing(unavailable)
-        record = await one(conn, f"""SELECT m.id, (m.person_id=%(person_id)s OR EXISTS (
+        record = await one(conn, f"""SELECT m.id, (m.visibility='team' OR m.person_id=%(person_id)s OR EXISTS (
             SELECT 1 FROM page_files f JOIN board_posts p ON p.id=f.board_post_id
             JOIN board_threads b ON b.id=p.thread_id WHERE f.media_id=m.id AND {board_ledger.VISIBLE}
         )) AS visible FROM media_uploads m WHERE m.public_id=%(media_id)s AND m.uploaded_at IS NOT NULL""",

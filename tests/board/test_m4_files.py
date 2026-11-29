@@ -19,6 +19,8 @@ ADD = '1904_board_files.sql'
 VALIDATE = '1905_board_files_validate.sql'
 MEDIA = '1806_page_media.sql'
 PARTS = '1912_board_file_parts.sql'
+GALLERY = '1915_media_library_and_gallery.sql'
+GALLERY_VALIDATE = '1916_media_library_validate.sql'
 LINKS = {'kind': 'links', 'items': [{'title': 'Report', 'url': 'https://example.com/report'}]}
 MIRROR = {'kind': 'image', 'image': {'repo': 'example/project', 'ref': 'main', 'path': 'picture.png'}}
 
@@ -55,11 +57,11 @@ async def test_m4_upgrade_and_m3_writes(pool, tmp_path):
             assert await migrate(conn, tmp_path) == [VALIDATE]
             assert (await one(conn, check))['convalidated'] is True
 
-            for path in (MEDIA, PARTS):
+            for path in (MEDIA, PARTS, GALLERY, GALLERY_VALIDATE):
                 (tmp_path / path).symlink_to(MIGRATIONS / path)
-            assert await migrate(conn, tmp_path) == [MEDIA, PARTS]
-            assert (await one(conn, 'SELECT part,media_id FROM page_files WHERE board_post_id=%s',
-                              (post['id'],))) == {'part': 0, 'media_id': None}
+            assert await migrate(conn, tmp_path) == [MEDIA, PARTS, GALLERY, GALLERY_VALIDATE]
+            assert (await one(conn, 'SELECT part,item_index,media_id FROM page_files WHERE board_post_id=%s',
+                              (post['id'],))) == {'part': 0, 'item_index': 0, 'media_id': None}
             key = await tokens.create(conn, person['id'], 'Acme agent', ['agent'])
             token = await tokens.verify(conn, key)
             record = await one(conn, """INSERT INTO media_uploads
@@ -86,6 +88,8 @@ async def test_m4_upgrade_and_m3_writes(pool, tmp_path):
             (tmp_path / VALIDATE).unlink()
             (tmp_path / MEDIA).unlink()
             (tmp_path / PARTS).unlink()
+            (tmp_path / GALLERY).unlink()
+            (tmp_path / GALLERY_VALIDATE).unlink()
             assert await migrate(conn, tmp_path) == []
             await conn.execute('DELETE FROM page_files WHERE task_id=%s OR ask_id=%s', (task['id'], ask['id']))
             await conn.execute(old_write, (task['id'], None, 'image/png', b'Task picture'))
@@ -197,7 +201,7 @@ async def test_mirror_acl_storage_limits_and_redaction(app, client, monkeypatch)
     error = await ada.call('board_post', args, error=True)
     assert error['error']['message'].startswith('Pictures from this repository') and not calls
     ctx.workspace.config.board.shareable_image_repos = ['example/project']
-    await ada.call('board_post', {**args, 'blocks': [MIRROR] * 5}, error=True)
+    await ada.call('board_post', {**args, 'blocks': [MIRROR] * 13}, error=True)
     preview = {'kind': 'preview', 'name': 'Agent', 'text': 'Details', 'image': MIRROR['image']}
     error = await ada.call('board_post', {**args, 'blocks': [preview]}, error=True)
     assert 'Put the picture in its own image block.' in error['error']['message'] and not calls

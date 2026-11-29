@@ -676,6 +676,7 @@ async def test_m2_schema_accepts_m1_writes_after_rollback(pool, tmp_path):
                 "1910_dream.sql", "1911_dream_validate.sql",
                 "1912_board_file_parts.sql", "1913_memory_pending.sql",
                 "1914_task_slack_state.sql",
+                "1915_media_library_and_gallery.sql", "1916_media_library_validate.sql",
             ]
             assert await migrate(conn, m1) == []
             saved = await one(conn, "SELECT stalled_at FROM board_threads WHERE id=%s", (thread["id"],))

@@ -85,6 +85,8 @@ async def thread_frame(ctx, conn, row, person, csrf, people):
     if row['reason'] == 'turn_cap':
         cap = ctx.workspace.config.board.max_consecutive_agent_posts
         line = f'The agents stopped after {cap} turns. A reply from you lets them go on.'
+    elif post and (post.get('provenance') or {}).get('via') == 'board_show':
+        line = 'Illo shared this for you.'
     else:
         line = f"{name} {'mentioned' if row['reason'] == 'mention' else 'asks'} you."
     body = (board_thread.chips(row, row, person) + f'</ul><h1><a href="{url}">{e(row["title"])}</a></h1>'
@@ -116,7 +118,9 @@ async def open_threads(conn, person):
         FROM grouped ORDER BY card_order LIMIT 30
     )
     SELECT c.*,last.actor,last.is_human,last.provenance,stats.posts,stats.agent_at,
-           ep.state AS episode_state,ep.headstart_target,ep.headstart_until
+           ep.state AS episode_state,ep.headstart_target,ep.headstart_until,
+           COALESCE(media.media_count, 0) AS media_count,
+           COALESCE(media.media_previews, '[]'::jsonb) AS media_previews
     FROM cards c LEFT JOIN LATERAL (
         SELECT p.actor,p.is_human,p.provenance FROM board_posts p WHERE p.thread_id=c.id ORDER BY p.id DESC LIMIT 1
     ) last ON true LEFT JOIN LATERAL (
@@ -128,7 +132,50 @@ async def open_threads(conn, person):
         AND (state='headstart' OR NOT EXISTS (
             SELECT 1 FROM board_episodes live WHERE live.thread_id=c.id AND live.state IN ('open','waiting','headstart','escalated')))
         ORDER BY id DESC LIMIT 1
-    ) ep ON true ORDER BY c.card_order""", {'person_id': person['id']})
+    ) ep ON true LEFT JOIN LATERAL (
+        SELECT count(*) AS media_count,
+               COALESCE(jsonb_agg(preview ORDER BY preview_order) FILTER (WHERE preview_order <= 4), '[]'::jsonb) AS media_previews
+        FROM (
+            SELECT row_number() OVER (ORDER BY p.id DESC, f.position ASC, f.item_index ASC) AS preview_order,
+                   jsonb_build_object(
+                       'post_id', p.id,
+                       'position', f.position,
+                       'item_index', f.item_index,
+                       'media_type', f.media_type,
+                       'has_poster', EXISTS (
+                           SELECT 1 FROM page_files pf
+                           WHERE pf.board_post_id=p.id AND pf.position=f.position
+                             AND pf.item_index=f.item_index AND pf.part=1
+                       )
+                   ) AS preview
+            FROM page_files f
+            JOIN board_posts p ON p.id=f.board_post_id
+            WHERE p.thread_id=c.id AND f.part=0
+        ) ranked
+    ) media ON true ORDER BY c.card_order""", {'person_id': person['id']})
+
+
+def _card_media_strip(thread_id, previews, media_count):
+    if not previews:
+        return ''
+    base = board_thread.path(thread_id)
+    thumbs = []
+    for item in previews:
+        src = f"{base}/file/{item['post_id']}/{item['position']}?item={item['item_index']}"
+        is_video = (item.get('media_type') or '').startswith('video/')
+        if is_video and item.get('has_poster'):
+            thumbs.append(
+                f'<span class="thumb video"><img src="{src}&amp;part=poster" alt="" loading="lazy">'
+                '<span class="play" aria-hidden="true">▶</span></span>'
+            )
+        elif is_video:
+            thumbs.append('<span class="thumb video-only" aria-label="Video"><span class="play" aria-hidden="true">▶</span></span>')
+        else:
+            thumbs.append(f'<span class="thumb"><img src="{src}" alt="" loading="lazy"></span>')
+    extra = media_count - len(previews)
+    if extra > 0:
+        thumbs.append(f'<span class="thumb more">+{extra}</span>')
+    return f'<a class="card-media" href="{base}" aria-label="Open media ({media_count})">{"".join(thumbs)}</a>'
 
 
 def thread_card(ctx, row, person, people, csrf):
@@ -153,6 +200,9 @@ def thread_card(ctx, row, person, people, csrf):
     else:
         line = 'Quiet'
     count = row['posts']
+    media_count = int(row.get('media_count') or 0)
+    media_html = _card_media_strip(row['id'], row.get('media_previews') or (), media_count)
+    media_line = f'<p>{media_count} media</p>' if media_count else ''
     attrs = note_attrs(group_key=row.get('group_key'), task_id=row.get('task_id'))
     actions = (
         '<div class="note-actions">'
@@ -167,7 +217,8 @@ def thread_card(ctx, row, person, people, csrf):
             f'<p class="card-head"><span class="pulse {mark}"></span><b>{e(name)}</b>'
             f'<span>{e(age(row["last_post_at"]))}</span></p>'
             f'<h1><a href="{board_thread.path(row["id"])}">{e(row["title"])}</a></h1>'
-            f'<div class="card-lines"><p>{count} {"post" if count == 1 else "posts"}</p><p>{e(line)}</p></div>'
+            + media_html
+            + f'<div class="card-lines"><p>{count} {"post" if count == 1 else "posts"}</p>{media_line}<p>{e(line)}</p></div>'
             + actions + '</article>')
 
 

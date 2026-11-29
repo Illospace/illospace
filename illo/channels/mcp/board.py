@@ -51,7 +51,7 @@ class Post(Arguments):
     visibility: Literal["team", "private"] | None = None
     reply_to_post_id: Id | None = None
     source_ref: str | None = Field(default=None, min_length=1, max_length=128)
-    blocks: list[board.Block] = Field(default_factory=list, max_length=6)
+    blocks: list[board.Block] = Field(default_factory=list, max_length=12)
     mentions: list[str] = Field(default_factory=list, max_length=11)
     question: str | None = Field(default=None, min_length=1, max_length=240)
     options: list[Option] | None = Field(default=None, min_length=2, max_length=5)
@@ -106,6 +106,11 @@ async def post(ctx, args):
                 if (block["kind"] == "image" and "upload" not in block["image"]
                         and not block.get("image_link")):
                     del block["image"]
+                elif block["kind"] == "gallery":
+                    for item in block.get("items") or ():
+                        if (item["kind"] == "image" and "upload" not in item["media"]
+                                and not item.get("image_link")):
+                            del item["media"]
             prepared = (blocks, files)
     else:
         prepared = (blocks, await outside.prepare(ctx.app, blocks))
@@ -124,7 +129,8 @@ def tools(factory):
             ("board_post", Post, board.post, "write_internal",
              "Start a topic, post to a task or GitHub issue, or reply in a thread. Use source_ref "
              "to retry the same post. For decision_needed, mention a person and provide a question, "
-             "two to five options, and the recommended option ID. Use media_upload to attach an image or video. "
+             "two to five options, and the recommended option ID. Use media_upload to attach an image, "
+             "video, or multi-item gallery block (hero, grid, compare, strip, or stack). "
              "Reuse a media ID from any agent token of the same person."),
             ("board_ack", Ack, board.ack, "write_internal",
              "Acknowledge your mentions by post ID, or through a post in a thread."),

@@ -396,6 +396,7 @@
 
   // The arrow keys pan in short eased steps, but not while a control, a link or a summary has the focus.
   addEventListener('keydown', event => {
+    if (document.querySelector('dialog.lightbox[open]')) return;
     const step = {ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1]}[event.key];
     if (!step || small.matches || event.altKey || event.ctrlKey || event.metaKey ||
         document.activeElement?.closest(control) || !getSelection().isCollapsed) return;
@@ -406,6 +407,81 @@
     draw(true);
   });
 
+  // Native <dialog> lightbox for full-size media inspection inside board frames.
+  let lbDialog = null, lbItems = [], lbIndex = 0, lbImg, lbCount, lbPrev, lbNext, lbFoot;
+  function ensureLightbox() {
+    if (lbDialog) return lbDialog;
+    lbDialog = document.createElement('dialog');
+    lbDialog.className = 'lightbox';
+    const bar = document.createElement('div');
+    bar.className = 'lb-bar';
+    lbCount = document.createElement('span');
+    lbCount.className = 'lb-count';
+    lbPrev = document.createElement('button');
+    lbPrev.type = 'button'; lbPrev.className = 'lb-btn'; lbPrev.textContent = '← Prev';
+    lbNext = document.createElement('button');
+    lbNext.type = 'button'; lbNext.className = 'lb-btn'; lbNext.textContent = 'Next →';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button'; closeBtn.className = 'lb-btn'; closeBtn.textContent = 'Close';
+    bar.append(lbCount, lbPrev, lbNext, closeBtn);
+    const stage = document.createElement('div');
+    stage.className = 'lb-stage';
+    lbImg = document.createElement('img');
+    stage.append(lbImg);
+    lbFoot = document.createElement('div');
+    lbFoot.className = 'lb-foot';
+    lbDialog.append(bar, stage, lbFoot);
+    document.body.append(lbDialog);
+    lbPrev.addEventListener('click', () => stepLightbox(-1));
+    lbNext.addEventListener('click', () => stepLightbox(1));
+    closeBtn.addEventListener('click', () => lbDialog.close());
+    lbDialog.addEventListener('click', event => { if (event.target === lbDialog) lbDialog.close(); });
+    lbDialog.addEventListener('keydown', event => {
+      if (event.key === 'ArrowLeft') { event.preventDefault(); stepLightbox(-1); }
+      else if (event.key === 'ArrowRight') { event.preventDefault(); stepLightbox(1); }
+    });
+    return lbDialog;
+  }
+  function renderLightbox() {
+    const item = lbItems[lbIndex];
+    if (!item) return;
+    lbImg.src = item.dataset.lightboxSrc || '';
+    lbImg.alt = item.querySelector('img')?.alt || '';
+    lbCount.textContent = lbItems.length > 1 ? `${lbIndex + 1} / ${lbItems.length}` : 'Image';
+    lbPrev.hidden = lbNext.hidden = lbItems.length <= 1;
+    lbPrev.disabled = lbIndex <= 0;
+    lbNext.disabled = lbIndex >= lbItems.length - 1;
+    lbFoot.replaceChildren();
+    if (item.dataset.lightboxLabel) {
+      const badge = document.createElement('span');
+      badge.className = 'g-label';
+      badge.textContent = item.dataset.lightboxLabel;
+      lbFoot.append(badge);
+    }
+    if (item.dataset.lightboxCaption) {
+      const cap = document.createElement('p');
+      cap.className = 'lb-cap';
+      cap.textContent = item.dataset.lightboxCaption;
+      lbFoot.append(cap);
+    }
+  }
+  function stepLightbox(delta) {
+    const next = lbIndex + delta;
+    if (next < 0 || next >= lbItems.length) return;
+    lbIndex = next;
+    renderLightbox();
+  }
+  board.addEventListener('click', event => {
+    const trigger = event.target.closest('[data-lightbox-src]');
+    if (!trigger) return;
+    const group = trigger.closest('.gallery, .post, .f') || board;
+    lbItems = [...group.querySelectorAll('[data-lightbox-src]')];
+    lbIndex = Math.max(0, lbItems.indexOf(trigger));
+    const dialog = ensureLightbox();
+    renderLightbox();
+    if (!dialog.open) dialog.showModal();
+  });
+
   // Refresh the other columns while the person writes in Needs you or opens an inline reply.
   function editingIn(section) {
     if (!section) return false;
@@ -414,7 +490,7 @@
       [...section.querySelectorAll('textarea,input:not([type="hidden"])')].some(i => i.value !== i.defaultValue);
   }
   async function refresh() {
-    if (document.hidden || busy || cardDrag) return;
+    if (document.hidden || busy || cardDrag || document.querySelector('dialog.lightbox[open]')) return;
     busy = true;
     try {
       const response = await fetch('/web/board', {cache: 'no-store', credentials: 'same-origin'});

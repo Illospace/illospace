@@ -16,7 +16,7 @@ from illo.ledger import agent_oauth, asks, audit, mcp
 from illo.tasks.access import token_viewer
 from illo.tasks.pages import media, outside
 from illo.tasks.pages.markdown import safe_url
-from illo.tasks.pages.schema import Checks, Image, TextPreview, Video
+from illo.tasks.pages.schema import Bars, Checks, Gallery, Image, Text, TextPreview, Video
 from illo.tools.registry import Arguments, Refusal
 
 NOT_FOUND = "The board item was not found."
@@ -45,6 +45,7 @@ def visible_to(person_id="%(person_id)s"):
 
 
 VISIBLE = visible_to()
+TEAM_VISIBLE = f"(b.visibility='team' AND NOT EXISTS ({PRIVATE_TASKS}))"
 _OPEN_DECISIONS = """SELECT d.id FROM board_posts d
     JOIN asks a ON a.id=d.ask_id
     WHERE d.thread_id=b.id AND d.kind='decision_needed'
@@ -79,7 +80,10 @@ class Links(Arguments):
     items: list[Link] = Field(min_length=1, max_length=12)
 
 
-Block = Annotated[TextPreview | Checks | Links | Image | Video, Field(discriminator="kind")]
+Block = Annotated[
+    Text | TextPreview | Checks | Bars | Links | Image | Video | Gallery,
+    Field(discriminator="kind"),
+]
 _BLOCKS = TypeAdapter(list[Block])
 
 
@@ -291,18 +295,30 @@ def reject_preview_image(blocks):
     return blocks
 
 
+def _media_count(blocks):
+    total = 0
+    for block in blocks:
+        if block["kind"] in {"image", "video"}:
+            total += 1
+        elif block["kind"] == "gallery":
+            total += len(block.get("items") or ())
+    return total
+
+
 def _safe_blocks(blocks):
     reject_preview_image(blocks)
     try:
         clean = [block.model_dump() for block in _BLOCKS.validate_python(blocks)]
     except ValidationError:
-        raise ValueError("Use only text preview, checks, links, image, and video blocks.") from None
-    if len(clean) > 6:
-        raise ValueError("Use at most six blocks.")
-    if sum(block["kind"] in {"image", "video"} for block in clean) > 4:
-        raise ValueError("Use at most four image or video blocks.")
-    if len(json.dumps(clean).encode()) > 32 * 1024:
-        raise ValueError("Board blocks must fit in 32 KB.")
+        raise ValueError(
+            "Use only text, text preview, checks, bars, links, image, video, and gallery blocks."
+        ) from None
+    if len(clean) > 12:
+        raise ValueError("Use at most 12 blocks.")
+    if _media_count(clean) > 16:
+        raise ValueError("Use at most 16 media items across blocks.")
+    if len(json.dumps(clean).encode()) > 64 * 1024:
+        raise ValueError("Board blocks must fit in 64 KB.")
     return clean
 
 
@@ -354,8 +370,15 @@ def _at_turn_cap(workspace, thread):
 
 
 def outside_images(blocks):
-    return [block["image"] for block in blocks
-            if block["kind"] == "image" and "upload" not in block["image"]]
+    images = []
+    for block in blocks:
+        if block["kind"] == "image" and "upload" not in block["image"]:
+            images.append(block["image"])
+        elif block["kind"] == "gallery":
+            for item in block.get("items") or ():
+                if item["kind"] == "image" and "upload" not in item["media"]:
+                    images.append(item["media"])
+    return images
 
 
 async def preflight_post_images(conn, workspace, token, request, blocks):
@@ -523,8 +546,10 @@ def _thread_result(row, workspace):
                                        - row["consecutive_agent_posts"])}
 
 
-async def _recent(conn, workspace, reader, *, state, task_id=None, ticket_url=None, query=None, group_key=None, limit):
-    rows = await all_rows(conn, f"""SELECT b.* FROM board_threads b WHERE {VISIBLE}
+async def _recent_with_visibility(
+    conn, workspace, vis_sql, vis_params, *, state, task_id=None, ticket_url=None, query=None, group_key=None, limit
+):
+    rows = await all_rows(conn, f"""SELECT b.* FROM board_threads b WHERE {vis_sql}
         AND (%(state)s::text IS NULL OR b.state=%(state)s)
         AND (%(task_id)s::bigint IS NULL OR b.task_id=%(task_id)s OR (
           b.task_id IS NULL AND b.ticket_url IN (
@@ -534,13 +559,20 @@ async def _recent(conn, workspace, reader, *, state, task_id=None, ticket_url=No
         AND (%(group)s::text IS NULL OR b.group_key=%(group)s)
         AND (%(query)s::text IS NULL OR b.tsv @@ websearch_to_tsquery('english',%(query)s))
         ORDER BY b.last_post_at DESC,b.id DESC LIMIT %(limit)s""",
-        {**reader.params(), "state": state, "task_id": task_id, "ticket": ticket_url,
+        {**vis_params, "state": state, "task_id": task_id, "ticket": ticket_url,
          "query": query or None, "group": group_key, "limit": limit})
     return [await _thread_result_with_episode(conn, row, workspace) for row in rows]
 
 
+async def _recent(conn, workspace, reader, *, state, task_id=None, ticket_url=None, query=None, group_key=None, limit):
+    return await _recent_with_visibility(
+        conn, workspace, VISIBLE, reader.params(),
+        state=state, task_id=task_id, ticket_url=ticket_url, query=query, group_key=group_key, limit=limit,
+    )
+
+
 _IMAGE_FIELDS = {"image", "image_link", "repo", "path", "ref", "sha", "mirror", "mirror_path",
-                 "bytes", "data", "upload", "video", "poster"}
+                 "bytes", "data", "upload", "video", "poster", "media"}
 
 
 def _redact_blocks(value):
@@ -551,11 +583,46 @@ def _redact_blocks(value):
     return value
 
 
-def _read_block(block, stored, poster, media_id):
+def _read_block(block, position, files, posters):
+    key = f"{position}:0"
+    stored = key in files
+    poster = key in posters
+    media_id = files.get(key)
     uploaded = {"media_id": media_id} if media_id is not None else {}
     if block["kind"] == "video":
         return {"kind": "video", "title": block.get("title", ""), "description": block["description"],
                 "stored": stored, "poster": poster, **uploaded}
+    if block["kind"] == "gallery":
+        items = []
+        for idx, item in enumerate(block.get("items") or ()):
+            ikey = f"{position}:{idx}"
+            imed = files.get(ikey)
+            entry = {
+                "kind": item["kind"],
+                "label": item.get("label", ""),
+                "caption": item.get("caption", ""),
+                "stored": ikey in files,
+                **({"media_id": imed} if imed is not None else {}),
+            }
+            if item["kind"] == "image":
+                entry["alt"] = item.get("alt", "")
+                if (
+                    item.get("image_link")
+                    and (link := (item.get("media") or {}).get("url"))
+                    and safe_url(link)
+                    and link.startswith("https://")
+                ):
+                    entry["link"] = link
+            else:
+                entry["description"] = item.get("description", "")
+                entry["poster"] = ikey in posters
+            items.append(entry)
+        return {
+            "kind": "gallery",
+            "title": block.get("title", ""),
+            "layout": block.get("layout", "grid"),
+            "items": items,
+        }
     if block["kind"] != "image":
         return _redact_blocks(block)
     result = {"kind": "image", "alt": block.get("alt", ""), "caption": block.get("caption", ""),
@@ -565,25 +632,30 @@ def _read_block(block, stored, poster, media_id):
     return result
 
 
-async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state="open",
-               task_id=None, ticket_url=None, query=None, group_key=None, limit=50):
-    reader = await _reader(conn, workspace, token)
+async def _read_with_visibility(
+    conn, workspace, vis_sql, vis_params, *, thread_id=None, after_post_id=0, state="open",
+    task_id=None, ticket_url=None, query=None, group_key=None, limit=50,
+):
     if thread_id is None:
         ticket_url = canonical_ticket(workspace, ticket_url) if ticket_url is not None else None
-        return {"threads": await _recent(conn, workspace, reader, state=state, task_id=task_id,
-                                         ticket_url=ticket_url, query=query, group_key=group_key, limit=limit)}
-    params = {**reader.params(), "thread_id": thread_id, "after": after_post_id, "limit": limit}
+        return {"threads": await _recent_with_visibility(
+            conn, workspace, vis_sql, vis_params, state=state, task_id=task_id,
+            ticket_url=ticket_url, query=query, group_key=group_key, limit=limit,
+        )}
+    params = {**vis_params, "thread_id": thread_id, "after": after_post_id, "limit": limit}
     row = await one(conn, f"""SELECT b.*,ARRAY({_OPEN_DECISIONS} ORDER BY d.id) AS open_decision_ids,
         ARRAY(SELECT row_to_json(page) FROM (
             SELECT p.id,p.thread_id,p.at,p.actor,p.is_human,p.provenance,p.kind,p.text,
                 p.blocks,p.mentions,p.reply_to_post_id,p.ask_id,
-                (SELECT COALESCE(jsonb_object_agg(f.position,m.public_id),'{{}}') FROM page_files f
-                    LEFT JOIN media_uploads m ON m.id=f.media_id WHERE f.board_post_id=p.id AND f.part=0) AS files,
-                ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id AND f.part=1) AS poster_positions
+                (SELECT COALESCE(jsonb_object_agg(f.position::text || ':' || f.item_index::text, m.public_id),'{{}}')
+                    FROM page_files f LEFT JOIN media_uploads m ON m.id=f.media_id
+                    WHERE f.board_post_id=p.id AND f.part=0) AS files,
+                ARRAY(SELECT f.position::text || ':' || f.item_index::text
+                    FROM page_files f WHERE f.board_post_id=p.id AND f.part=1) AS poster_positions
             FROM board_posts p WHERE p.thread_id=b.id AND p.id>%(after)s
             ORDER BY p.id LIMIT %(limit)s
         ) page) AS posts
-        FROM board_threads b WHERE b.id=%(thread_id)s AND {VISIBLE}""", params)
+        FROM board_threads b WHERE b.id=%(thread_id)s AND {vis_sql}""", params)
     if not row or (group_key is not None and row["group_key"] != group_key):
         raise ValueError(NOT_FOUND)
     from illo.board.labels import actor_label
@@ -592,11 +664,33 @@ async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state
     for post in row["posts"]:
         files = post.pop("files")
         posters = set(post.pop("poster_positions"))
-        post["blocks"] = [_read_block(block, str(position) in files, position in posters, files.get(str(position)))
+        post["blocks"] = [_read_block(block, position, files, posters)
                           for position, block in enumerate(post["blocks"])]
         post["actor_label"] = asdict(actor_label(workspace, people, post))
     return {"thread": await _thread_result_with_episode(conn, row, workspace), "posts": row["posts"],
             "open_decision_ids": row["open_decision_ids"]}
+
+
+async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state="open",
+               task_id=None, ticket_url=None, query=None, group_key=None, limit=50):
+    reader = await _reader(conn, workspace, token)
+    return await _read_with_visibility(
+        conn, workspace, VISIBLE, reader.params(), thread_id=thread_id, after_post_id=after_post_id,
+        state=state, task_id=task_id, ticket_url=ticket_url, query=query, group_key=group_key, limit=limit,
+    )
+
+
+async def read_for_brain(conn, *, workspace, person=None, thread_id=None, after_post_id=0, state="open",
+                         task_id=None, ticket_url=None, query=None, group_key=None, limit=50):
+    """Read visible board threads or one thread for Illo's brain (team-only when person is None)."""
+    if not workspace.config.board.enabled:
+        raise ValueError("The board is off.")
+    vis_sql = VISIBLE if person is not None else TEAM_VISIBLE
+    vis_params = PersonReader(person).params() if person is not None else {}
+    return await _read_with_visibility(
+        conn, workspace, vis_sql, vis_params, thread_id=thread_id, after_post_id=after_post_id,
+        state=state, task_id=task_id, ticket_url=ticket_url, query=query, group_key=group_key, limit=limit,
+    )
 
 
 async def inbox(conn, *, workspace, token, include_recent_open=False, limit=30):
@@ -1046,13 +1140,252 @@ async def system_post(conn, thread_id, text, *, purpose, source_ref, episode_id,
     return row
 
 
+async def _show_task(conn, person, task_id, ticket_url):
+    mapped = []
+    person_id = person["id"] if person is not None else None
+    if ticket_url:
+        mapped = await all_rows(
+            conn,
+            f"""SELECT t.* FROM task_tickets tt JOIN tasks t ON t.id=tt.task_id
+                WHERE {TICKET_MATCH}=%s FOR SHARE OF t""",
+            (ticket_url,),
+        )
+        if any(t["visibility"] == "private" and (person_id is None or t["owner_person_id"] != person_id)
+               for t in mapped):
+            raise ValueError(NOT_FOUND)
+        ids = {t["id"] for t in mapped}
+        if len(ids) > 1 or (task_id is not None and ids != {task_id}):
+            raise ValueError("The ticket does not identify this task.")
+    if mapped:
+        return mapped[0]
+    if task_id is not None:
+        task = await one(
+            conn,
+            """SELECT * FROM tasks
+               WHERE id=%s AND (visibility='team' OR (%s::bigint IS NOT NULL AND owner_person_id=%s))
+               FOR SHARE""",
+            (task_id, person_id, person_id),
+        )
+        if not task:
+            raise ValueError(NOT_FOUND)
+        return task
+    return None
+
+
+async def _show_mentions(conn, workspace, targets, *, private, allowed_ids=None):
+    owners = {"agent:" + a.key: a.owner for a in workspace.agents}
+    recipients = {}
+    for raw in targets:
+        target = raw.strip()
+        if not target or target == "illo":
+            continue
+        if ":" not in target:
+            target = "person:" + target
+        if target in recipients:
+            continue
+        key = target.removeprefix("person:") if target.startswith("person:") else owners.get(target)
+        person = await one(conn, "SELECT id FROM people WHERE key=%s AND active", (key,))
+        if not person or (private and person["id"] not in (allowed_ids or set())):
+            raise ValueError("A mention recipient was not found.")
+        recipients[target] = person["id"]
+    if len(recipients) > 10:
+        raise ValueError("Use at most 10 mention recipients.")
+    return recipients
+
+
+async def show(
+    conn,
+    *,
+    workspace,
+    person=None,
+    run_id=None,
+    text,
+    blocks=(),
+    thread_id=None,
+    title=None,
+    task_id=None,
+    ticket_url=None,
+    visibility=None,
+    group_key=None,
+    mentions=(),
+    base_url="",
+):
+    """Create or append an Illo showcase post on the board with visible media."""
+    from illo.board import decision
+
+    if not workspace.config.board.enabled:
+        raise ValueError("The board is off.")
+    if not workspace.config.pages.enabled:
+        raise ValueError("Task pages are off.")
+    clean_blocks = _safe_blocks(blocks)
+    if outside_images(clean_blocks):
+        raise ValueError("Use uploaded media IDs from media_list or board_read.")
+    clean_group = None
+    if group_key is not None:
+        try:
+            clean_group = decision.clean_group_key(group_key)
+        except decision.InvalidDecision:
+            raise ValueError("group_key must be 2 to 48 lowercase letters, digits, or hyphens.") from None
+
+    vis_sql = VISIBLE if person is not None else TEAM_VISIBLE
+    vis_params = PersonReader(person).params() if person is not None else {}
+
+    if thread_id is not None:
+        if task_id is not None or ticket_url is not None or title is not None:
+            raise ValueError("Use thread_id by itself to select an existing thread.")
+        params = {**vis_params, "thread_id": thread_id}
+        if not await one(conn, f"SELECT b.id FROM board_threads b WHERE b.id=%(thread_id)s AND {vis_sql} FOR UPDATE OF b", params):
+            raise ValueError(NOT_FOUND)
+        thread = await one(
+            conn,
+            f"SELECT b.*, EXISTS ({PRIVATE_TASKS}) AS private_task FROM board_threads b WHERE b.id=%(thread_id)s AND {vis_sql}",
+            params,
+        )
+        if not thread:
+            raise ValueError(NOT_FOUND)
+        if thread["state"] != "open":
+            raise ValueError("The thread is closed.")
+        private = thread["visibility"] == "private" or bool(thread.get("private_task"))
+        if visibility == "private" and not private:
+            raise ValueError("Use a private thread for a private post.")
+        if visibility == "team" and private:
+            raise ValueError("This thread is private.")
+        effective_visibility = "private" if private else "team"
+    else:
+        ticket = canonical_ticket(workspace, ticket_url) if ticket_url is not None else None
+        task = await _show_task(conn, person, task_id, ticket)
+        if task and task["visibility"] == "private":
+            visibility = "private"
+        effective_visibility = visibility or "team"
+        if effective_visibility == "private" and person is None:
+            raise ValueError("A team run cannot create a private board post.")
+        if not (title or task or ticket):
+            raise ValueError("Give a title, task ID, or ticket URL for the thread.")
+        resolved_task_id = task["id"] if task else None
+        owner_id = person["id"] if effective_visibility == "private" else None
+        args = {
+            **vis_params,
+            "title": (title or (task["title"] if task else ticket))[:200],
+            "visibility": effective_visibility,
+            "owner": owner_id,
+            "task_id": resolved_task_id,
+            "ticket": ticket,
+            "group_key": clean_group,
+        }
+        thread = None
+        while thread is None:
+            if resolved_task_id is not None or ticket is not None:
+                found = await one(
+                    conn,
+                    f"""SELECT b.*, ({vis_sql}) AS visible, EXISTS ({PRIVATE_TASKS}) AS private_task
+                        FROM board_threads b
+                        WHERE b.state='open' AND b.visibility=%(visibility)s
+                          AND (b.visibility='team' OR b.owner_person_id=%(owner)s)
+                          AND (b.task_id=%(task_id)s OR b.ticket_url=%(ticket)s OR (
+                              b.task_id IS NULL AND b.ticket_url IN (
+                                SELECT {TICKET_MATCH} FROM task_tickets tt WHERE tt.task_id=%(task_id)s
+                              )))
+                        ORDER BY (b.task_id=%(task_id)s) DESC NULLS LAST,
+                          (b.ticket_url=%(ticket)s) DESC NULLS LAST,b.id LIMIT 1
+                        FOR UPDATE OF b""",
+                    args,
+                )
+                if found:
+                    if not found["visible"]:
+                        raise ValueError(NOT_FOUND)
+                    thread = found
+                    break
+            inserted = await one(
+                conn,
+                """INSERT INTO board_threads
+                   (title,visibility,owner_person_id,created_by,task_id,ticket_url,group_key)
+                   VALUES (%(title)s,%(visibility)s,%(owner)s,'illo',%(task_id)s,%(ticket)s,%(group_key)s)
+                   ON CONFLICT DO NOTHING RETURNING *""",
+                args,
+            )
+            if inserted:
+                thread = inserted
+                break
+        await _attach_links(conn, thread, resolved_task_id, ticket)
+        private = thread["visibility"] == "private" or bool(thread.get("private_task"))
+        effective_visibility = "private" if private else "team"
+
+    if clean_group and thread.get("group_key") is None:
+        await conn.execute("UPDATE board_threads SET group_key=%s WHERE id=%s", (clean_group, thread["id"]))
+
+    guest_ids = (
+        {r["person_id"] for r in await all_rows(
+            conn, "SELECT person_id FROM board_thread_guests WHERE thread_id=%s", (thread["id"],)
+        )}
+        if effective_visibility == "private"
+        else set()
+    )
+    allowed_ids = (
+        {pid for pid in (thread["owner_person_id"], person["id"] if person else None) if pid is not None} | guest_ids
+        if effective_visibility == "private"
+        else None
+    )
+    recipients = await _show_mentions(
+        conn, workspace, mentions, private=(effective_visibility == "private"), allowed_ids=allowed_ids
+    )
+    provenance = {"via": "board_show", "purpose": "showcase"}
+    if run_id is not None:
+        provenance["run_id"] = run_id
+    if person is not None:
+        provenance["for_person"] = person["key"]
+
+    row = await one(
+        conn,
+        """INSERT INTO board_posts
+           (thread_id,actor,at,is_human,provenance,kind,text,blocks,mentions)
+           VALUES (%s,'illo',clock_timestamp(),false,%s,'message',%s,%s,%s)
+           RETURNING id,thread_id""",
+        (thread["id"], Jsonb(provenance), text, Jsonb(media.without_refs(clean_blocks)), list(recipients)),
+    )
+    if recipients:
+        await conn.execute(
+            """INSERT INTO board_mentions (thread_id,post_id,target,recipient_person_id)
+               SELECT %s,%s,target,person_id FROM unnest(%s::text[],%s::bigint[]) AS m(target,person_id)""",
+            (thread["id"], row["id"], list(recipients), list(recipients.values())),
+        )
+    await conn.execute(
+        "UPDATE board_threads SET last_post_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=%s",
+        (thread["id"],),
+    )
+    await media.bind_visible(
+        conn,
+        clean_blocks,
+        visibility=effective_visibility,
+        person_id=person["id"] if person is not None else None,
+        board_post_id=row["id"],
+    )
+    base = base_url.rstrip("/")
+    return {
+        "thread_id": thread["id"],
+        "post_id": row["id"],
+        "title": thread["title"],
+        "visibility": effective_visibility,
+        "url": f"{base}/web/board/t/{thread['id']}" if base else f"/web/board/t/{thread['id']}",
+        "board_url": f"{base}/web/board#b{thread['id']}" if base else f"/web/board#b{thread['id']}",
+        "media_count": _media_count(clean_blocks),
+        "mentions": list(recipients),
+    }
+
+
 async def _thread_result_with_episode(conn, row, workspace):
     from illo.board.episodes import ACTIVE
 
     episode = await one(conn, """SELECT state,headstart_until,headstart_target
         FROM board_episodes WHERE thread_id=%s AND state=ANY(%s) ORDER BY id DESC LIMIT 1""",
         (row["id"], list(ACTIVE)))
+    media_row = await one(
+        conn,
+        """SELECT count(*) AS n FROM page_files f JOIN board_posts p ON p.id=f.board_post_id
+           WHERE p.thread_id=%s AND f.part=0""",
+        (row["id"],),
+    )
     return _thread_result(row, workspace) | {
         "group_key": row["group_key"],
+        "media_count": int(media_row["n"]) if media_row else 0,
         "coordinator": (episode | {"escalated_at": row["escalated_at"]}) if episode else None,
     }

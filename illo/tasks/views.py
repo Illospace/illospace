@@ -31,6 +31,23 @@ async def full(conn, workspace, row, viewer, *, limit=20, ctx=None):
             on_board = any(kind == 't' and task['id'] == row['id'] for _, kind, task in frames)
         result["page_url"] = (pages.url(getattr(ctx, "app", ctx), row["id"], on_board=on_board) if ctx
                               else pages.workspace_url(workspace, row["id"], on_board=on_board))
+        media_row = await one(
+            conn,
+            """SELECT (
+                (SELECT count(*) FROM page_files WHERE task_id=%s AND part=0)
+                + (SELECT count(*) FROM media_uploads m
+                   WHERE m.task_id=%s AND m.uploaded_at IS NOT NULL
+                     AND (m.referenced_at IS NOT NULL OR m.expires_at>clock_timestamp())
+                     AND m.visibility='team'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM page_files pf
+                         WHERE pf.task_id=%s AND pf.media_id=m.id AND pf.part=0
+                     ))
+            ) AS n""",
+            (row["id"], row["id"], row["id"]),
+        )
+        if media_row and media_row["n"]:
+            result["media_count"] = int(media_row["n"])
     result["wake"] = data_text("task-wake", latest["text"]) if latest else None
     agent = next((a for a in workspace.agents if "agent:" + a.key == row["holder"]), None)
     if agent and await one(conn, "SELECT 1 FROM task_wakes WHERE task_id=%s AND finished_at IS NULL", (row["id"],)):
