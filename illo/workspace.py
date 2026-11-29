@@ -386,6 +386,7 @@ class PagesConfig(Model):
     open: Literal["page", "board"] = "page"
     enabled: bool = False
     outside_images: bool = False
+    media_store_mb: int = Field(default=1024, ge=0, le=102400)
     url: str | None = None
 
     @field_validator("url")

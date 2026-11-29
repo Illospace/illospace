@@ -18,3 +18,4 @@ def test_board_lock_keys_have_one_owner():
     assert owners[12000011] == ["illo/board/escalate.py"]
     assert owners[12000012] == ["illo/board/policy.py"]
     assert owners[12000013] == ["illo/board/wake.py"]
+    assert owners[18060001] == ["illo/tasks/pages/media.py"]

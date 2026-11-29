@@ -14,7 +14,8 @@ from illo.channels.slack.tasks import _visible
 from illo.db import all_rows, one
 from illo.ledger import board, tasks
 from illo.tasks import progress
-from illo.tasks.pages import ask_page, markdown, outside, render, signin
+from illo.tasks.pages import ask_page, markdown, render, signin
+from illo.tasks.pages.files import file_response
 
 THREAD_HEADERS = {**render.HEADERS, 'Content-Security-Policy':
                   render.HEADERS['Content-Security-Policy'] + "; script-src 'self'; connect-src 'self'"}
@@ -120,7 +121,8 @@ def short_post(workspace, people, post):
 async def read_posts(conn, thread, person, *, after=None, post_id=None):
     return await all_rows(conn, f"""SELECT p.*,
         CASE WHEN r.id IS NOT NULL THEN row_to_json(r) END AS reply,
-        ARRAY(SELECT position FROM page_files WHERE board_post_id=p.id) AS files,
+        ARRAY(SELECT position FROM page_files WHERE board_post_id=p.id AND part=0) AS files,
+        ARRAY(SELECT position FROM page_files WHERE board_post_id=p.id AND part=1) AS posters,
         EXISTS(SELECT 1 FROM board_mentions m WHERE m.post_id=p.id AND m.recipient_person_id=%(person_id)s
                AND m.target=%(target)s AND NOT EXISTS (SELECT 1 FROM board_mention_acks a
                    WHERE a.post_id=m.post_id AND a.target=m.target AND a.reader_key=m.target)) AS unread
@@ -185,7 +187,7 @@ async def post_html(ctx, post, person, people, *, inline=''):
         if block['kind'] == 'preview':
             block = {key: value for key, value in block.items() if key != 'image'}
         body += await render.block_html(ctx, f"{path(post['thread_id'])}/file/{post_id}", position, block,
-                                        person, files=post['files'], repo_images=False)
+                                        person, files=post['files'], posters=post['posters'], repo_images=False)
     if who != 'illo' and post['mentions']:
         names = ', '.join(target_label(ctx.workspace, people, target) for target in post['mentions'])
         body += '<p class="to">To ' + e(names) + '</p>'
@@ -416,7 +418,6 @@ async def page(ctx, conn, thread, person, token, *, after=None, marker='', notic
 
 async def route(ctx, request, action):
     from illo.tasks.pages.web import (
-        file_response,
         form_data,
         html,
         missing,
@@ -450,8 +451,7 @@ async def route(ctx, request, action):
         if action == 'file':
             if not await one(conn, 'SELECT 1 FROM board_posts WHERE thread_id=%s AND id=%s', (thread_id, post_id)):
                 return missing(MISSING)
-            file = await outside.read(conn, int(position), board_post_id=post_id)
-            return file_response(file['data'], file['media_type']) if file else missing(MISSING)
+            return await file_response(conn, request, int(position), board_post_id=post_id) or missing(MISSING)
         if action == 'posts':
             after = bigint(request.query_params.get('after', '0'), zero=True)
             return missing(MISSING) if after is None else html(await page(ctx, conn, thread, person, token, after=after))

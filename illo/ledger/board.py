@@ -14,9 +14,9 @@ from pydantic import Field, TypeAdapter, ValidationError, field_validator
 from illo.db import all_rows, one
 from illo.ledger import agent_oauth, asks, audit, mcp
 from illo.tasks.access import token_viewer
-from illo.tasks.pages import outside
+from illo.tasks.pages import media, outside
 from illo.tasks.pages.markdown import safe_url
-from illo.tasks.pages.schema import Checks, Image, TextPreview
+from illo.tasks.pages.schema import Checks, Image, TextPreview, Video
 from illo.tools.registry import Arguments, Refusal
 
 NOT_FOUND = "The board item was not found."
@@ -79,7 +79,7 @@ class Links(Arguments):
     items: list[Link] = Field(min_length=1, max_length=12)
 
 
-Block = Annotated[TextPreview | Checks | Links | Image, Field(discriminator="kind")]
+Block = Annotated[TextPreview | Checks | Links | Image | Video, Field(discriminator="kind")]
 _BLOCKS = TypeAdapter(list[Block])
 
 
@@ -296,19 +296,20 @@ def _safe_blocks(blocks):
     try:
         clean = [block.model_dump() for block in _BLOCKS.validate_python(blocks)]
     except ValidationError:
-        raise ValueError("Use only text preview, checks, links, and image blocks.") from None
+        raise ValueError("Use only text preview, checks, links, image, and video blocks.") from None
     if len(clean) > 6:
         raise ValueError("Use at most six blocks.")
-    if sum(block["kind"] == "image" for block in clean) > 4:
-        raise ValueError("Use at most four pictures.")
+    if sum(block["kind"] in {"image", "video"} for block in clean) > 4:
+        raise ValueError("Use at most four image or video blocks.")
     if len(json.dumps(clean).encode()) > 32 * 1024:
         raise ValueError("Board blocks must fit in 32 KB.")
     return clean
 
 
-def _request_hash(request):
+async def _request_hash(conn, token_id, request):
     # The source reference selects the receipt. It has never been part of the request digest.
     body = {key: value for key, value in request.items() if key != "source_ref"}
+    body["blocks"] = await media.hash_blocks(conn, token_id, body["blocks"])
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
@@ -352,11 +353,17 @@ def _at_turn_cap(workspace, thread):
     return thread and thread["consecutive_agent_posts"] >= workspace.config.board.max_consecutive_agent_posts
 
 
+def outside_images(blocks):
+    return [block["image"] for block in blocks
+            if block["kind"] == "image" and "upload" not in block["image"]]
+
+
 async def preflight_post_images(conn, workspace, token, request, blocks):
     reader = await _reader(conn, workspace, token)
     source_ref = request["source_ref"]
     if source_ref is not None:
-        replay = await _replay(conn, reader, source_ref, _request_hash(request))
+        request_hash = await _request_hash(conn, reader.token_id, request)
+        replay = await _replay(conn, reader, source_ref, request_hash)
         if replay:
             return replay, False
     await _check_limit(conn, reader)
@@ -366,10 +373,7 @@ async def preflight_post_images(conn, workspace, token, request, blocks):
     recipients = await _recipients(conn, workspace, reader, request["mentions"], private=private)
     _decision_fields(request, recipients)
     count = 0
-    for block in blocks:
-        if block["kind"] != "image":
-            continue
-        image = block["image"]
+    for image in outside_images(blocks):
         if "repo" in image:
             if image["repo"] not in workspace.config.board.shareable_image_repos:
                 raise ValueError("Pictures from this repository cannot go on the board. Use a public HTTPS picture.")
@@ -421,6 +425,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
 
     await mcp.lock_token(conn, token["id"], "board")
     reader = await _reader(conn, workspace, token)
+    clean_blocks = _safe_blocks(blocks)
     request = {
         "text": text, "kind": kind, "thread_id": thread_id, "title": title,
         "task_id": task_id, "ticket_url": ticket_url, "visibility": visibility,
@@ -430,7 +435,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
     }
     request_hash = None
     if source_ref is not None:
-        request_hash = _request_hash(request)
+        request_hash = await _request_hash(conn, reader.token_id, request)
         replay = await _replay(conn, reader, source_ref, request_hash)
         if replay:
             if prepared is not None:
@@ -440,7 +445,9 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
 
     if kind == "decision":
         raise ValueError("A person must answer the linked ask.")
-    blocks = _safe_blocks(blocks)
+    blocks = clean_blocks
+    if media.refs(blocks) and not workspace.config.pages.enabled:
+        raise ValueError("Task pages are off.")
     thread, private, task_id, ticket_url = await _post_thread(conn, workspace, reader, request, lock=True)
     if _at_turn_cap(workspace, thread):
         if thread["stalled_reason"] is None:
@@ -452,7 +459,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
 
     if prepared is not None:
         blocks, files = prepared
-    elif any(block["kind"] == "image" for block in blocks):
+    elif outside_images(blocks):
         raise ValueError("The thread changed. Try the post again.")
     else:
         files = ()
@@ -486,7 +493,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
         VALUES (%s,%s,clock_timestamp(),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         RETURNING id,thread_id,ask_id,actor,is_human,kind,mentions,reply_to_post_id""",
         (thread["id"], reader.actor, reader.person_id, reader.token_id, Jsonb(provenance), kind,
-         text, Jsonb(blocks), list(recipients), reply_to_post_id, ask["id"] if ask else None,
+         text, Jsonb(media.without_refs(blocks)), list(recipients), reply_to_post_id, ask["id"] if ask else None,
          Jsonb(decision_spec) if decision_spec is not None else None, source_ref, request_hash))
     if ask:
         await conn.execute("UPDATE asks SET source_ref=%s WHERE id=%s AND source_ref IS NULL",
@@ -504,6 +511,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
     await _record_mutation(conn, reader)
     if files:
         await outside.replace(conn, files, board_post_id=row["id"])
+    await media.bind(conn, reader.token_id, blocks, board_post_id=row["id"])
     return _receipt(row)
 
 
@@ -531,7 +539,8 @@ async def _recent(conn, workspace, reader, *, state, task_id=None, ticket_url=No
     return [await _thread_result_with_episode(conn, row, workspace) for row in rows]
 
 
-_IMAGE_FIELDS = {"image", "image_link", "repo", "path", "ref", "sha", "mirror", "mirror_path", "bytes", "data"}
+_IMAGE_FIELDS = {"image", "image_link", "repo", "path", "ref", "sha", "mirror", "mirror_path",
+                 "bytes", "data", "upload", "video", "poster"}
 
 
 def _redact_blocks(value):
@@ -542,7 +551,10 @@ def _redact_blocks(value):
     return value
 
 
-def _read_block(block, stored):
+def _read_block(block, stored, poster):
+    if block["kind"] == "video":
+        return {"kind": "video", "title": block.get("title", ""), "description": block["description"],
+                "stored": stored, "poster": poster}
     if block["kind"] != "image":
         return _redact_blocks(block)
     result = {"kind": "image", "alt": block.get("alt", ""), "caption": block.get("caption", ""), "stored": stored}
@@ -563,7 +575,8 @@ async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state
         ARRAY(SELECT row_to_json(page) FROM (
             SELECT p.id,p.thread_id,p.at,p.actor,p.is_human,p.provenance,p.kind,p.text,
                 p.blocks,p.mentions,p.reply_to_post_id,p.ask_id,
-                ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id) AS file_positions
+                ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id AND f.part=0) AS file_positions,
+                ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id AND f.part=1) AS poster_positions
             FROM board_posts p WHERE p.thread_id=b.id AND p.id>%(after)s
             ORDER BY p.id LIMIT %(limit)s
         ) page) AS posts
@@ -575,7 +588,8 @@ async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state
     people = {p["key"]: p for p in await all_rows(conn, "SELECT key,name FROM people")}
     for post in row["posts"]:
         positions = set(post.pop("file_positions"))
-        post["blocks"] = [_read_block(block, position in positions)
+        posters = set(post.pop("poster_positions"))
+        post["blocks"] = [_read_block(block, position in positions, position in posters)
                           for position, block in enumerate(post["blocks"])]
         post["actor_label"] = asdict(actor_label(workspace, people, post))
     return {"thread": await _thread_result_with_episode(conn, row, workspace), "posts": row["posts"],

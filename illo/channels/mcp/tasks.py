@@ -65,7 +65,7 @@ async def handle(ctx, name, args):
     if name == "task_page":
         from illo.tasks.pages import _write
 
-        return await _write(ctx.conn, ctx.app, viewer, args, files, holder_only=True)
+        return await _write(ctx.conn, ctx.app, viewer, args, files, holder_only=True, token_id=ctx.token["id"])
     if name == "task_get":
         row = await ledger.get(ctx.conn, args["id"], viewer=viewer)
         if not row:
@@ -108,7 +108,7 @@ def tools(factory):
     from illo.tasks.pages.schema import Write as PageWrite
 
     entries = [
-        ("task_page", PageWrite, "write_internal", "Show a person the work they must review as its reader will see it, then the checks you made, each with its source. Do not repeat the brief. Replace the page of a task you hold and return its URL."),
+        ("task_page", PageWrite, "write_internal", "Show a person the work they must review as its reader will see it, then the checks you made, each with its source. Do not repeat the brief. Replace the page of a task you hold and return its URL. Use media_upload to attach an image or video. Each rewrite needs new upload IDs."),
         ("task_mine", Mine, "read", "Read your tasks with state, waits_for, and new_for_you. Read task_get before you work. An unnamed token reads the tasks of its person and their agents."),
         ("task_get", shared.Get, "read", "Read the brief, result version, links, pieces, checks, messages, silent_hours, and last wake result before you act."),
         ("task_write", shared.Write, "write_internal", "Write your result below the brief. Give either result with the version you read, or append. A message must say what changed and what you need. List each small choice that you made without a question under \"Choices I made for you\", so that the person can change one. Set returned true on the last write. Never say done."),

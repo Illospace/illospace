@@ -372,6 +372,7 @@ Tools. The first three keep the request and answer fields that agents use today.
 - `lane_report`: upsert of one lane. A token writes only the lanes of its own person. It cannot write a `github` lane: only the GitHub poller writes those. `source`, `external_id`, `title`, `state`, `summary`, `links`, `repo`, `machine`, `owner` (a person key, GitHub login, email, or Slack id; default: the person of the token; another person only for a new `team` lane), `visibility` (`team` or `private`), `event` (one line of what happened), `end_summary` (when the lane closes; it also becomes an item).
 - `lane_search`: `query`, `state`, `owner`, `limit`.
 - `ask_create`: `lane` (`source`, `external_id`), `kind`, `question`, `options`, `recommended`, `proof`, `owner` (optional), `due_at`, `expires_at`, `source_ref`. Returns `ask_id` and, if a rule answered at once, the answer.
+- `media_upload`: `media_type`, `size`, and `sha256`. Returns an upload ID and a private PUT address. It needs pages and the `agent` scope.
 - `ask_pull`: returns the answers that wait for the lanes of this token (`ask_id`, lane, option, text, who, when, via). `ask_ack`: `ask_id` → the answer is delivered. An answer that gets no ack is given again. After the end date the delivery state is `failed` and the owner sees it in the digest.
 - `ask_cancel`: `ask_id` or `source_ref`. For a question that is not open any more.
 - `signal_submit`: `source`, `dedupe_key`, `severity`, `title`, `body`, `data`. Returns a receipt at once.
@@ -524,13 +525,15 @@ The GitHub connector owns issue wake actions, task signals, proof checks, alert 
 
 ## Task pages
 
-Migration `1800_task_pages.sql` adds three tables:
+The ledger uses these tables for pages.
 
 | Table | State |
 |---|---|
 | `web_signins` | Browser request and pairing hashes, expiry, person, consent, and Slack card identity. |
 | `web_sessions` | Session token hash, person, creation, expiry, and last access. |
 | `task_pages` | One current block list per task, author, result version, and write time. Migration `1801_task_page_event.sql` adds `last_event_id`, the last task event that the writer could see. |
+| `page_files` | File bytes by task, ask, or board post and block position. Part 0 holds the main file. Part 1 holds a video poster. |
+| `media_uploads` | A token's declared uploads, with a hashed PUT key, file hash, size, type, and expiry. Pending uploads can hold bytes. On attachment, the bytes move to `page_files` in the same transaction as the page write. Illo keeps the used file hash for seven days. |
 
 A whole-page write replaces one JSON list in one transaction. The task lock serializes writes and decisions.
 The page keeps no block history. The task keeps its existing event history.
@@ -552,8 +555,10 @@ The existing agent OAuth flow keeps its own state and behaviour.
 | `GET /web/app.css` | Serve the page stylesheet with no cache. |
 | `GET /t/{id}` | Show a task visible to the signed-in person. |
 | `GET /t/{id}/progress` | Show computed task progress. The frame reads itself each 15 seconds while the task is in work. |
-| `GET /t/{id}/file/{position}` | Read one repository or stored picture through the same visibility check. Positions start at zero. |
-| `GET /web/a/{id}/file/{position}` | Read one stored picture for a signed-in participant of the request. Positions start at zero. |
+| `GET /t/{id}/file/{position}` | Read a repository picture or stored file through the task's visibility check. |
+| `GET /web/a/{id}/file/{position}` | Read a stored file as a signed-in request participant. |
+| `GET /web/board/t/{id}/file/{post_id}/{position}` | Read a stored file through the thread's visibility check. |
+| `PUT /api/media/{key}` | Receive the raw bytes of a declared upload. The URL key, declared hash, and size authorize the write. |
 | `POST /t/{id}/decide` | Call the existing Done, reopen, or message function. |
 
 These routes return 404 when `pages.enabled` is false. All HTML uses no-store and a strict CSP.
@@ -567,6 +572,7 @@ The server renders the full board. Forms and page scroll work without the script
 | `page_read` | `read` | `person_dm`, `team_channel`, `routine`, `agent_request`; deep runs with task reads. |
 | `page_write` | `write_internal` | `person_dm`, `routine`, `agent_request`; deep requests and the current task of a wait check. |
 | MCP `task_page` | `write_internal` | The `agent` token scope, for a task held by that token's agent. |
+| MCP `media_upload` | `write_internal` | The `agent` token scope. Each token can reserve up to 60 uploads per hour. |
 
 `page_read` takes `task`. The two writes take `task` and `blocks`.
 The shared block schema is in `illo/tasks/pages/schema.py`.

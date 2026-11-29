@@ -89,7 +89,7 @@ async def handle(action, ctx, args):
 async def post(ctx, args):
     blocks = board._safe_blocks(args["blocks"])
     prepared = None
-    if any(block["kind"] == "image" for block in blocks):
+    if board.outside_images(blocks):
         # The endpoint has performed a token lookup. End that read transaction before
         # the rate reservation so that it can commit before any network or mirror I/O.
         await ctx.conn.commit()
@@ -103,7 +103,8 @@ async def post(ctx, args):
         if allowed:
             files = await outside.prepare(ctx.app, blocks, store_refs=True)
             for block in blocks:
-                if block["kind"] == "image" and not block.get("image_link"):
+                if (block["kind"] == "image" and "upload" not in block["image"]
+                        and not block.get("image_link")):
                     del block["image"]
             prepared = (blocks, files)
     else:
@@ -123,7 +124,7 @@ def tools(factory):
             ("board_post", Post, board.post, "write_internal",
              "Start a topic, post to a task or GitHub issue, or reply in a thread. Use source_ref "
              "to retry the same post. For decision_needed, mention a person and provide a question, "
-             "two to five options, and the recommended option ID."),
+             "two to five options, and the recommended option ID. Use media_upload to attach an image or video."),
             ("board_ack", Ack, board.ack, "write_internal",
              "Acknowledge your mentions by post ID, or through a post in a thread."),
             ("board_resolve", Resolve, board.resolve, "write_internal",

@@ -9,7 +9,7 @@ from illo.db import one
 from illo.ledger import ask_workflow as workflow
 from illo.ledger import asks, board, items, lanes, mcp
 from illo.tasks import pages
-from illo.tasks.pages import outside
+from illo.tasks.pages import media, outside
 from illo.tools._comms_guard import contains_secret, has_hidden_format
 from illo.tools.registry import Refusal
 from illo.workspace import agent_acts_for_owner
@@ -55,6 +55,11 @@ async def create(ctx, args: dict) -> dict:
             return await created_result(ctx, existing)
     if args["blocks"] and not pages.enabled(ctx.app):
         raise Refusal("This team has no pages. Put the text in proof.text and the addresses in proof.links.")
+    if media.refs(args["blocks"]):
+        if ctx.token["scopes"] != ["agent"]:
+            raise Refusal("Only an agent can use an uploaded file.")
+        if multi:
+            raise Refusal("Use one owner for uploaded files.")
     targets = []
     seen_ids = set()
     raw_owners = args["owners"] if multi else [args["owner"]]
@@ -150,12 +155,13 @@ async def create(ctx, args: dict) -> dict:
             options=args["options"],
             recommended_option=args["recommended"],
             proof=args["proof"],
-            blocks=args["blocks"],
+            blocks=media.without_refs(args["blocks"]),
             due_at=due,
             expires_at=expires,
             source_ref=source_ref,
         )
         await outside.replace(ctx.conn, files, ask_id=row["id"])
+        await media.bind(ctx.conn, ctx.token["id"], args["blocks"], ask_id=row["id"])
         if doors.coordinator_active(ctx.app.workspace):
             await doors.attach_ask_to_board(
                 ctx.conn, ctx.app.workspace, row, token=ctx.token, lane=lane, owner=person

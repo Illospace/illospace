@@ -7,14 +7,25 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.requests import ClientDisconnect
 
 from illo.channels.slack import tasks as slack_tasks
 from illo.db import one
 from illo.ledger import audit, tasks
 from illo.ledger.tokens import digest
 from illo.tasks import pages
-from illo.tasks.pages import ask_page, board, board_thread, images, outside, render, signin
+from illo.tasks.pages import (
+    ask_page,
+    board,
+    board_thread,
+    files,
+    images,
+    media,
+    outside,
+    render,
+    signin,
+)
 
 
 def html(body, status=200, headers=render.HEADERS):
@@ -180,22 +191,34 @@ async def task_page(ctx, request, task_id, *, file_position=None, progress=False
         if not page or file_position < 0 or file_position >= len(page['blocks']):
             return missing()
         image = page['blocks'][file_position].get('image')
-        if not image:
-            return missing()
-        if 'url' in image:
-            file = await outside.read(conn, file_position, task_id=task_id)
-            return file_response(file['data'], file['media_type']) if file else missing()
+        if not image or 'repo' not in image or request.query_params.get('part') == 'poster':
+            return await files.file_response(conn, request, file_position, task_id=task_id) or missing()
         try:
             _, data, content_type = await images.read(ctx, image)
         except ValueError:
             return missing()
-        return file_response(data, content_type)
+        return files.mirror_response(request, data, content_type)
 
 
-def file_response(data, content_type):
-    return Response(data, media_type=content_type, headers={
-        **render.HEADERS, 'Content-Security-Policy': "default-src 'none'",
-        'Cache-Control': 'private, no-store', 'Content-Disposition': 'inline'})
+async def put_media(ctx, request):
+    if not pages.enabled(ctx):
+        return missing('The upload was not found or expired.')
+    key = request.path_params['key']
+    try:
+        async with ctx.pool.connection() as conn:
+            row = await media.upload(conn, key)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk[:row['size'] + 1 - len(body)])
+            if len(body) > row['size']:
+                raise media.UploadError(413, 'The file is larger than the declared size.')
+        async with ctx.pool.connection() as conn:
+            result = await media.store(conn, ctx, key, request.headers.get('content-type'), bytes(body))
+    except media.UploadError as exc:
+        return JSONResponse({'error': str(exc)}, status_code=exc.status, headers=render.HEADERS)
+    except ClientDisconnect:
+        return Response(status_code=400, headers=render.HEADERS)
+    return JSONResponse(result, headers=render.HEADERS)
 
 
 async def decide(ctx, request, task_id):
@@ -249,19 +272,28 @@ async def decide(ctx, request, task_id):
 
 class LinkLogFilter(logging.Filter):
     def filter(self, record):
-        # A log line shows the query string, and the query of a sign-in link holds its one-time key.
-        # Drop each sign-in line that has a query. The order and the encoding of its fields do not matter then.
-        return '/web/signin?' not in record.getMessage()
+        # Sign-in queries and upload paths hold one-time keys.
+        message = record.getMessage()
+        return '/web/signin?' not in message and '/api/media/' not in message
 
 
 async def setup(ctx):
+    async def cleanup_uploads():
+        await media.cleanup(ctx)
+
     for name in ('uvicorn.access', 'httpx', 'httpcore'):
         logging.getLogger(name).addFilter(LinkLogFilter())
     ctx.slack_actions.register('web-signin:', signin.action)
     ctx.slack_actions.register('web-open:', signin.open_action)
     ctx.slack_actions.register('web-open-ask:', signin.open_action)
     ctx.every(300, lambda: signin.cleanup(ctx))
+    ctx.every(300, cleanup_uploads)
     ctx.every(86400, lambda: outside.cleanup(ctx))
+
+    async def upload(request: Request):
+        return await put_media(ctx, request)
+
+    ctx.app.add_api_route('/api/media/{key}', upload, methods=['PUT'], include_in_schema=False)
 
     async def route(request: Request):
         path = request.url.path

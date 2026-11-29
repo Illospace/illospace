@@ -4,7 +4,7 @@ from psycopg.types.json import Jsonb
 
 from illo.db import one
 from illo.ledger import tasks
-from illo.tasks.pages import outside
+from illo.tasks.pages import media, outside
 from illo.tasks.pages.schema import Write
 
 
@@ -99,6 +99,8 @@ async def write(conn, ctx, viewer, args, *, holder_only=False):
     if not enabled(ctx):
         raise tasks.TaskError("Task pages are off.")
     args = Write.model_validate(args).model_dump()
+    if media.refs(args["blocks"]):
+        raise tasks.TaskError("Only an agent can use an uploaded file.")
     try:
         files = await outside.prepare(ctx, args["blocks"], link_only=True)
     except ValueError as exc:
@@ -107,12 +109,17 @@ async def write(conn, ctx, viewer, args, *, holder_only=False):
 
 
 @tasks._mutation
-async def _write(conn, ctx, viewer, args, files, *, holder_only=False):
+async def _write(conn, ctx, viewer, args, files, *, holder_only=False, token_id=None):
     row = await tasks._require(conn, args["task"], viewer)
     if holder_only:
         tasks._working_holder(row, viewer)
     blocks = args["blocks"]
     await outside.replace(conn, files, task_id=row["id"])
+    if media.refs(blocks):
+        if token_id is None:
+            raise tasks.TaskError("Only an agent can use an uploaded file.")
+        await media.bind(conn, token_id, blocks, task_id=row["id"])
+        blocks = await media.hash_blocks(conn, token_id, blocks)
     before = await one(conn, "SELECT blocks FROM task_pages WHERE task_id=%s", (row["id"],))
     # The task lock is held, so no event of this task can come between this read and the write.
     last = await one(conn, "SELECT max(id) AS id FROM task_events WHERE task_id=%s", (row["id"],))
