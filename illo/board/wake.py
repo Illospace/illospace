@@ -11,10 +11,8 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from illo.connectors import github_tasks
-from illo.connectors.addresses import PublicTransport
 from illo.connectors.github_client import GitHubAppRequired, GitHubError
-from illo.connectors.http import private_http_logs
-from illo.connectors.store import vault
+from illo.connectors.wake_http import load_wake_secret, post_webhook
 from illo.db import one
 from illo.ledger import board, sensors
 
@@ -318,10 +316,7 @@ async def _deliver_webhook(ctx, wake):
         if not post:
             return THREAD_UNAVAILABLE
         if agent.wake.secret:
-            try:
-                secret = await vault(ctx).get(conn, agent.wake.secret)
-            except ValueError:
-                pass
+            secret = await load_wake_secret(ctx, conn, agent.wake.secret)
             if not secret:
                 return "The webhook signing key is unavailable."
         if not await _lease_current(conn, wake):
@@ -337,14 +332,8 @@ async def _deliver_webhook(ctx, wake):
         headers["X-Illo-Signature"] = "sha256=" + hmac.digest(secret.encode(), body, "sha256").hex()
         signed = timestamp.encode() + b"." + body
         headers["X-Illo-Signature-256"] = "sha256=" + hmac.digest(secret.encode(), signed, "sha256").hex()
-    transport = PublicTransport(getattr(ctx, "wake_transport", None)
-                                or httpx.AsyncHTTPTransport(trust_env=False))
     try:
-        with private_http_logs():
-            async with httpx.AsyncClient(transport=transport, timeout=10, trust_env=False,
-                                         follow_redirects=False) as client:
-                async with client.stream("POST", str(agent.wake.url), content=body, headers=headers) as response:
-                    status = response.status_code
+        status = await post_webhook(ctx, str(agent.wake.url), body, headers, timeout_s=10)
     except (ValueError, httpx.InvalidURL):
         return "The webhook address or redirect is not allowed."
     if status == 429 or status >= 500:

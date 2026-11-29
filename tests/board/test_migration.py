@@ -37,6 +37,7 @@ async def test_board_migration_applies_to_an_existing_database_and_a_fresh_one(p
                 "1908_comms_review.sql", "1909_comms_review_validate.sql",
                 "1910_dream.sql", "1911_dream_validate.sql",
                 "1912_board_file_parts.sql", "1913_memory_pending.sql",
+                "1914_task_slack_state.sql",
             ]
             assert await migrate(conn) == []
             assert await one(conn, "SELECT name FROM people WHERE key='ada'") == {"name": "Ada"}

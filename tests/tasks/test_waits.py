@@ -11,7 +11,7 @@ from illo.db import all_rows, one
 from illo.deep import worker
 from illo.gateway import InboundEvent
 from illo.gateway.principal import Authority
-from illo.ledger import kv, people, tasks
+from illo.ledger import people, tasks
 from illo.tasks import release, waits
 from illo.tools._format import data_text
 from illo.tools.registry import Refusal
@@ -174,7 +174,7 @@ async def test_complete_review_card_and_buttons(ctx, fake_brain, choice):
     await surface.tick(ctx)
     async with ctx.pool.connection() as conn:
         current = await tasks.get(conn, row["id"], viewer=ADA)
-        card = await kv.get(conn, f"task:card:{row['id']}")
+        card = (await surface._state(conn, row["id"]))["card"]
         ada = await people.get(conn, "ada")
     posts = [c for c in ctx.slack_client.calls if c["method"] == "chat_postMessage" and c.get("blocks")]
     assert PROOF in str(posts[-1]["blocks"])

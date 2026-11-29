@@ -4,12 +4,15 @@ import logging
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
+from illo import slackapi
 from illo.asks import cards, proof
 from illo.connectors.http import private_http_logs
 from illo.db import one
 from illo.ledger import ask_workflow as ledger
-from illo.ledger import asks, board, rules, sensors
+from illo.ledger import asks, board, items, lanes, rules, sensors
 from illo.tasks import pages
+from illo.tools._comms_guard import contains_secret, has_hidden_format
+from illo.tools.registry import Refusal
 
 log = logging.getLogger(__name__)
 
@@ -18,22 +21,69 @@ def message_id(kind, row_id):
     return str(uuid5(NAMESPACE_URL, f"illo:{kind}:{row_id}"))
 
 
+def parse_iso_timestamp(value, *, error_message="Use an ISO timestamp with a time zone"):
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed
+    except ValueError:
+        raise ValueError(error_message) from None
+
+
+async def ensure_saved_visible(
+    conn,
+    proof_dict,
+    *,
+    principal,
+    requester_person_id,
+    targets,
+    share_saved: bool = False,
+):
+    """Verify every `saved:<id>` reference in proof is visible to caller and all targets."""
+    saved = await proof.saved_items(conn, proof_dict, principal)
+    for ref, item in saved.items():
+        if not item:
+            raise ValueError(f"You cannot see {ref}.")
+        missing_for_target = False
+        for target in targets:
+            if not await items.get(conn, ref, principal="person:" + target["key"]):
+                missing_for_target = True
+                break
+        if missing_for_target:
+            if (
+                share_saved
+                and requester_person_id is not None
+                and item["kind"] == "saved"
+                and item["owner_person_id"] == requester_person_id
+            ):
+                combined = f"{item['title']}\n{item['body']}"
+                if contains_secret(combined) or has_hidden_format(combined):
+                    raise Refusal(
+                        "This saved item cannot be shared automatically because it contains "
+                        "sensitive credentials or hidden control characters."
+                    )
+                published = await items.publish(conn, ref, owner_person_id=requester_person_id)
+                if not published:
+                    raise ValueError(f"The person who must answer cannot see {ref}.")
+            else:
+                raise ValueError(f"The person who must answer cannot see {ref}.")
+    return saved
+
+
 async def post_dm(ctx, person, text, blocks, kind, row_id, *, metadata=None, channel=None):
     """Use a stable message ID across a retry after an uncertain Slack response."""
-    if not ctx.slack_client or not person or not person["slack_id"]:
-        return None
-    if channel is None:
-        opened = await ctx.slack_client.conversations_open(users=person["slack_id"])
-        channel = opened["channel"]["id"]
-    fields = {"blocks": blocks} if blocks else {}
-    if metadata:
-        if not channel.startswith("D"):
-            return None
-        fields.update(metadata=metadata, unfurl_links=False, unfurl_media=False)
-    sent = await ctx.slack_client.chat_postMessage(
-        channel=channel, text=text, client_msg_id=message_id(kind, row_id), **fields
+    return await slackapi.dm_open_and_post(
+        ctx,
+        person,
+        text,
+        blocks=blocks,
+        client_msg_id=message_id(kind, row_id),
+        metadata=metadata,
+        channel=channel,
     )
-    return {"channel": channel, "ts": sent["ts"]}
 
 
 async def notify_agent_answer(ctx, conn, answered: dict, agent_label: str) -> None:
@@ -57,10 +107,11 @@ async def notify_agent_answer(ctx, conn, answered: dict, agent_label: str) -> No
     notice = f"Answered ask #{answered['id']} via {agent_label}: {summary}"
     try:
         if answered.get("slack_channel") and answered.get("slack_ts"):
-            await ctx.slack_client.chat_postMessage(
-                channel=answered["slack_channel"],
+            await slackapi.post_message(
+                ctx,
+                answered["slack_channel"],
+                notice,
                 thread_ts=answered["slack_ts"],
-                text=notice,
                 client_msg_id=message_id("ask_agent_answer", answered["id"]),
             )
         else:
@@ -241,3 +292,100 @@ async def answer(conn, ask_id, person_id, *, option=None, text=None, workspace=N
             if scout_finding is not None:
                 answered = {**answered, "scout_task_finding": scout_finding}
         return answered
+
+
+async def reassign_ask(
+    app,
+    conn,
+    *,
+    ask_id: int,
+    actor_person_id: int | None,
+    new_owner: dict,
+    principal: str,
+    commit_before_slack: bool = False,
+) -> dict:
+    """Reassign an open ask (and any linked board escalation) to `new_owner`."""
+    from illo.board import doors
+
+    board_info = None
+    old_channel = None
+    old_ts = None
+    is_board = False
+    async with conn.transaction():
+        ask = await board.lock_for_ask(conn, ask_id)
+        if not ask or not await is_live(conn, ask):
+            raise ValueError("The ask is no longer open.")
+        if actor_person_id not in {ask["owner_person_id"], ask["requester_person_id"]}:
+            raise Refusal("Only the current owner or requester can reassign this ask.")
+        caller = await one(conn, "SELECT * FROM people WHERE id=%s AND active", (actor_person_id,))
+        if not caller:
+            raise Refusal("Caller is inactive.")
+        if new_owner["id"] == ask["owner_person_id"]:
+            return {
+                "reassigned": False,
+                "ask_id": ask["id"],
+                "owner": new_owner["key"],
+                "reason": "already_owner",
+            }
+        if ask["lane_id"]:
+            lane = await lanes.get(conn, ask["lane_id"], principal=principal)
+            if not lane or (
+                lane["visibility"] == "private" and lane["owner_person_id"] != new_owner["id"]
+            ):
+                raise ValueError("The lane is not visible to the new owner.")
+        await ensure_saved_visible(
+            conn,
+            ask.get("proof") or {},
+            principal=principal,
+            requester_person_id=actor_person_id,
+            targets=[new_owner],
+            share_saved=False,
+        )
+        old_owner_id = ask["owner_person_id"]
+        old_channel, old_ts = ask.get("slack_channel"), ask.get("slack_ts")
+        is_board = await asks.is_board_ask(conn, ask)
+        if is_board:
+            board_info = await doors.reassign_board_ask(
+                conn,
+                app.workspace,
+                ask,
+                old_owner_id=old_owner_id,
+                new_owner=new_owner,
+                caller=caller,
+                slack_connected=bool(app.slack_client),
+            )
+        updated = await asks.reassign(conn, ask["id"], new_owner_id=new_owner["id"])
+        if not updated:
+            raise ValueError("The ask is no longer open.")
+    if commit_before_slack:
+        await conn.commit()
+    if app.slack_client and old_channel and old_ts:
+        notice = f"Reassigned to {new_owner['name']}."
+        try:
+            await app.slack_client.chat_update(
+                channel=old_channel,
+                ts=old_ts,
+                text=notice,
+                blocks=[cards.section(f"Reassigned to *{cards.escape(new_owner['name'])}*.")],
+            )
+        except Exception:
+            pass
+    if not is_board and app.slack_client:
+        try:
+            if commit_before_slack:
+                async with conn.transaction():
+                    await sync_card(app, conn, updated)
+                await conn.commit()
+            else:
+                await sync_card(app, conn, updated)
+        except Exception:
+            pass
+    result = {
+        "reassigned": True,
+        "ask_id": updated["id"],
+        "owner": new_owner["key"],
+    }
+    if board_info:
+        result["thread_id"] = board_info["thread_id"]
+    return result
+

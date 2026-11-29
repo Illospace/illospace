@@ -150,7 +150,12 @@ async def _event(conn, row, actor, kind, text="", data=None):
         data["holder"] = row["holder"]
     event = await one(conn, """INSERT INTO task_events (task_id,actor,kind,text,data)
         VALUES (%s,%s,%s,%s,%s) RETURNING *""", (row["id"], actor, kind, text, Jsonb(data)))
-    await kv.set(conn, f"task:pending:{row['id']}", {"event": event["id"]})
+    await conn.execute(
+        """INSERT INTO task_slack_state (task_id, pending_event_id)
+        VALUES (%s, %s)
+        ON CONFLICT (task_id) DO UPDATE SET pending_event_id = EXCLUDED.pending_event_id""",
+        (row["id"], event["id"]),
+    )
     reason = {"handed": "task.handed", "reopened": "task.reopened", "released": "task.released"}.get(kind)
     if kind == "message" and data.get("wake"):
         reason = "task.message"
