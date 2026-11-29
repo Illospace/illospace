@@ -41,8 +41,11 @@ class ImageUrl(Arguments):
         return value
 
 
+UPLOAD_ID_PATTERN = r"^upl_[A-Za-z0-9_-]{16,64}$"
+
+
 class Upload(Arguments):
-    upload: str = Field(pattern=r"^upl_[A-Za-z0-9_-]{16,64}$")
+    upload: str = Field(pattern=UPLOAD_ID_PATTERN)
 
 
 class Text(Arguments):

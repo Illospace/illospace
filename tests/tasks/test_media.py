@@ -10,11 +10,12 @@ import pytest
 
 from illo.db import all_rows, one
 from illo.ledger import tokens
+from illo.tasks import pages
 from illo.tasks.pages import media, outside
 from tests.asks.test_request_pages import ASK, login
 from tests.mcp.client import AgentClient
+from tests.tasks.test_pages import ANA, make
 from tests.tasks.test_pages import ctx as ctx
-from tests.tasks.test_pages import make
 
 
 def png(width=1):
@@ -89,7 +90,8 @@ async def test_upload_tool_and_put_retry(ctx, app, http, caplog):
         row = await one(conn, "SELECT * FROM media_uploads")
         assert row["key_hash"] == tokens.digest(key)
         assert (row["token_id"], row["person_id"]) == (client.token_id, client.person_id)
-        assert row["data"] == PNG and row["uploaded_at"] and row["used_at"] is None
+        assert row["data"] == PNG and row["uploaded_at"]
+        assert row["referenced_at"] is None and row["unreferenced_since"] is None
         await conn.execute("UPDATE agent_oauth_limits SET attempts=60 WHERE key=%s AND kind='media_upload'",
                            (str(client.token_id),))
     error = await client.call("media_upload", args, error=True)
@@ -144,6 +146,7 @@ def test_mp4_box_sizes_and_count():
 async def test_binding_expiry_reuse_and_rollback(ctx, app, http):
     client = await AgentClient.create(app, http)
     same_person = await AgentClient.create(app, http, label="Second Acme agent")
+    other_person = await AgentClient.create(app, http, person="ben")
     img = await uploaded(client)
     video = await client.call("media_upload", declared(VIDEO, VIDEO_TYPE))
     missing_video = {"upload": video["upload_id"]}
@@ -151,7 +154,7 @@ async def test_binding_expiry_reuse_and_rollback(ctx, app, http):
     args = {**ASK, "blocks": [image, video_block(missing_video)]}
     error = await client.call("ask_create", args, error=True)
     assert "has no file yet" in error["error"]["message"]
-    error = await same_person.call("ask_create", {**ASK, "blocks": [image]}, error=True)
+    error = await other_person.call("ask_create", {**ASK, "blocks": [image]}, error=True)
     assert "was not found or expired" in error["error"]["message"]
     error = await client.call("ask_create", {**ASK, "blocks": [video_block(img)]}, error=True)
     assert "is not a video file" in error["error"]["message"]
@@ -168,19 +171,73 @@ async def test_binding_expiry_reuse_and_rollback(ctx, app, http):
     first = await client.call("ask_create", {**ASK, "blocks": [image], "source_ref": "acme-ask"})
     replay = await client.call("ask_create", {**args, "source_ref": "acme-ask"})
     assert replay["ask_id"] == first["ask_id"]
-    error = await client.call("ask_create", {**ASK, "blocks": [image]}, error=True)
-    assert "was already used" in error["error"]["message"]
+    second = await same_person.call("ask_create", {**ASK, "blocks": [image]})
+    assert second["ask_id"] != first["ask_id"]
 
     async with ctx.pool.connection() as conn:
-        row = await one(conn, "SELECT data,used_at FROM media_uploads WHERE public_id=%s", (img["upload"],))
-        assert row["data"] is None and row["used_at"]
-        assert await one(conn, "SELECT 1 FROM page_files WHERE ask_id=%s AND part=0 AND uploaded",
-                         (first["ask_id"],))
-        await conn.execute("UPDATE media_uploads SET used_at=now()-interval '8 days' WHERE used_at IS NOT NULL")
+        row = await one(conn, "SELECT id,data,referenced_at FROM media_uploads WHERE public_id=%s",
+                        (img["upload"],))
+        assert row["data"] == PNG and row["referenced_at"]
+        refs = await all_rows(conn, "SELECT ask_id,data FROM page_files WHERE media_id=%s ORDER BY ask_id",
+                              (row["id"],))
+        assert refs == [{"ask_id": ask["ask_id"], "data": None} for ask in (first, second)]
+
+
+async def test_cleanup_keeps_media_until_retention_ends(ctx, app, http):
+    ctx.workspace.config.pages.media_retention_days = 2
+    client = await AgentClient.create(app, http)
+    unused = await uploaded(client)
+    media_ref, reused = await uploaded(client), await uploaded(client)
+    blocks = [{"kind": "image", "image": ref} for ref in (media_ref, reused)]
+    first = await client.call("ask_create", {**ASK, "blocks": blocks})
+    async with ctx.pool.connection() as conn:
+        await conn.execute("UPDATE media_uploads SET expires_at=now()-interval '1 hour'")
     await media.cleanup(ctx)
     async with ctx.pool.connection() as conn:
-        assert not await one(conn, "SELECT 1 FROM media_uploads")
-        assert await one(conn, "SELECT 1 FROM page_files WHERE ask_id=%s", (first["ask_id"],))
+        assert await all_rows(conn, "SELECT public_id,unreferenced_since FROM media_uploads ORDER BY id") == [
+            {"public_id": ref["upload"], "unreferenced_since": None} for ref in (media_ref, reused)]
+        assert not await one(conn, "SELECT 1 FROM media_uploads WHERE public_id=%s", (unused["upload"],))
+        await conn.execute("UPDATE asks SET state='cancelled',created_at=now()-interval '91 days' WHERE id=%s",
+                           (first["ask_id"],))
+    await outside.cleanup(ctx)
+    await media.cleanup(ctx)
+    async with ctx.pool.connection() as conn:
+        assert not await one(conn, "SELECT 1 FROM page_files")
+        rows = await all_rows(conn, "SELECT unreferenced_since FROM media_uploads ORDER BY id")
+        assert len(rows) == 2 and all(row["unreferenced_since"] for row in rows)
+        await conn.execute("UPDATE media_uploads SET unreferenced_since=now()-interval '1 day'")
+    await media.cleanup(ctx)
+    async with ctx.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM media_uploads"))["n"] == 2
+    await client.call("ask_create", {**ASK, "blocks": [blocks[1]]})
+    async with ctx.pool.connection() as conn:
+        assert await one(conn, "SELECT 1 FROM media_uploads WHERE public_id=%s AND unreferenced_since IS NULL",
+                         (reused["upload"],))
+        # A later cleanup also clears a stale retention date on a referenced record.
+        await conn.execute("UPDATE media_uploads SET unreferenced_since=now()-interval '3 days'")
+    await media.cleanup(ctx)
+    async with ctx.pool.connection() as conn:
+        assert await all_rows(conn, "SELECT public_id,unreferenced_since FROM media_uploads") == [
+            {"public_id": reused["upload"], "unreferenced_since": None}]
+
+
+async def test_cleanup_skips_locked_records(ctx, app, http):
+    ctx.workspace.config.board.coordinator.enabled = False
+    client = await AgentClient.create(app, http)
+    ref = await uploaded(client)
+    args = {**ASK, "blocks": [{"kind": "image", "image": ref}]}
+    ask = await client.call("ask_create", args)
+    task = await make(ctx)
+    async with ctx.pool.connection() as conn:
+        await conn.execute("DELETE FROM asks WHERE id=%s", (ask["ask_id"],))
+        await conn.execute("UPDATE media_uploads SET unreferenced_since=now()-interval '91 days'")
+    async with ctx.pool.connection() as conn:
+        await conn.execute("SELECT id FROM media_uploads FOR UPDATE")
+        await asyncio.wait_for(media.cleanup(ctx), timeout=5)
+        await media.bind(conn, client.person_id, args["blocks"], task_id=task["id"])
+    await media.cleanup(ctx)
+    async with ctx.pool.connection() as conn:
+        assert await one(conn, "SELECT 1 FROM media_uploads WHERE unreferenced_since IS NULL")
 
 
 async def test_quota_counts_pending_and_bound_uploads(ctx, app, http, monkeypatch):
@@ -194,7 +251,7 @@ async def test_quota_counts_pending_and_bound_uploads(ctx, app, http, monkeypatc
     assert sorted(response.status_code for response in responses) == [200, 507]
     first, next_upload = (a, b) if responses[0].status_code == 200 else (b, a)
     result = await client.call("ask_create", {**ASK, "blocks": [video_block({"upload": first["upload_id"]})]})
-    assert (await put(http, first, data)).status_code == 409
+    assert (await put(http, first, data)).status_code == 200
     assert (await put(http, next_upload, data)).status_code == 507
 
     monkeypatch.setattr(outside, "STORE_BYTES", len(PNG))
@@ -204,6 +261,12 @@ async def test_quota_counts_pending_and_bound_uploads(ctx, app, http, monkeypatc
         await conn.execute("UPDATE asks SET state='cancelled',created_at=now()-interval '91 days' WHERE id=%s",
                            (result["ask_id"],))
     await outside.cleanup(ctx)
+    await media.cleanup(ctx)
+    assert (await put(http, next_upload, data)).status_code == 507
+    async with ctx.pool.connection() as conn:
+        await conn.execute("""UPDATE media_uploads SET unreferenced_since=now()-interval '91 days'
+            WHERE unreferenced_since IS NOT NULL""")
+    await media.cleanup(ctx)
     assert (await put(http, next_upload, data)).status_code == 200
 
 
@@ -213,14 +276,15 @@ async def test_task_and_ask_pages_render_and_serve_video(ctx, app, http):
     task = await make(ctx)
     block = video_block(await uploaded(client, VIDEO, VIDEO_TYPE), await uploaded(client))
     params = {"task": task["id"], "blocks": [block]}
-    await client.call("task_page", params)
-    await client.call("task_page", params, error=True)
-    other_block = video_block(await uploaded(client, VIDEO, VIDEO_TYPE))
+    assert (await client.call("task_page", params))["blocks"] == [block]
+    assert (await client.call("task_page", params))["blocks"] == [block]
+    other_block = video_block(block["video"])
     ask = await client.call("ask_create", {**ASK, "blocks": [other_block]})
     async with ctx.pool.connection() as conn:
-        rows = await all_rows(conn, "SELECT task_id,ask_id,position,part FROM page_files WHERE uploaded ORDER BY id")
+        rows = await all_rows(conn, "SELECT task_id,ask_id,position,part FROM page_files WHERE media_id IS NOT NULL")
         assert {(r["task_id"], r["ask_id"], r["position"], r["part"]) for r in rows} == {
             (task["id"], None, 0, 0), (task["id"], None, 0, 1), (None, ask["ask_id"], 0, 0)}
+        assert (await pages.read(conn, ctx, ANA, task["id"]))["blocks"] == [block]
 
     for path in (f"/t/{task['id']}", f"/web/a/{ask['ask_id']}"):
         http.cookies.clear()
@@ -243,6 +307,6 @@ async def test_task_and_ask_pages_render_and_serve_video(ctx, app, http):
     assert poster.status_code == 200 and poster.content == PNG
     assert (await http.get(f"/web/a/{ask['ask_id']}/file/0?part=poster")).status_code == 404
 
-    rewrite = video_block(await uploaded(client, VIDEO, VIDEO_TYPE))
-    await client.call("task_page", {**params, "blocks": [rewrite]})
+    await client.call("task_page", {**params, "blocks": [other_block]})
     assert (await http.get(f"/t/{task['id']}/file/0?part=poster")).status_code == 404
+    assert (await http.get(f"/t/{task['id']}/file/0")).content == VIDEO

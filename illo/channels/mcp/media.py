@@ -47,5 +47,6 @@ DESCRIPTION = (
     "Reserve a private upload for a PNG, JPEG, WebP, or H.264 MP4 file up to 8 MiB. "
     "Give its byte count and lowercase SHA-256. PUT the raw bytes to upload_url, for example "
     "curl -T file -H 'Content-Type: video/mp4' <upload_url>. Keep the URL private. "
-    'Within one hour, use {"upload": "<upload_id>"} in an image or video block.'
+    'Within one hour, use {"upload": "<upload_id>"} in an image or video block. '
+    "Any agent token of the same person can reuse the ID in another block."
 )

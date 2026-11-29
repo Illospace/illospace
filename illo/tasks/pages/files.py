@@ -69,13 +69,29 @@ async def file_response(conn, request, position, **owner):
             return Response(file["data"], media_type=file["media_type"], headers=HEADERS)
         return None
     info = await outside.file_info(conn, position, part=part, **owner)
+    return await _stored_range(conn, requested, info, outside.FILE_SOURCE + ' WHERE f.id=%s', outside.FILE_DATA)
+
+
+async def media_response(conn, request, media_id):
+    source = ' FROM media_uploads WHERE id=%s'
+    requested = _range(request)
+    if requested is None:
+        file = await one(conn, 'SELECT data,media_type' + source, (media_id,))
+        if file:
+            return Response(file["data"], media_type=file["media_type"], headers=HEADERS)
+        return None
+    info = await one(conn, 'SELECT id,media_type,octet_length(data) AS size' + source, (media_id,))
+    return await _stored_range(conn, requested, info, source, 'data')
+
+
+async def _stored_range(conn, requested, info, source, data_expression):
     if not info:
         return None
     size = info["size"]
     start, end = _bounds(requested, size)
     if start > end:
         return _unsatisfiable(size)
-    file = await one(conn, "SELECT substring(data FROM %s FOR %s) AS data FROM page_files WHERE id=%s",
+    file = await one(conn, f"SELECT substring({data_expression} FROM %s FOR %s) AS data" + source,
                      (start + 1, end - start + 1, info["id"]))
     if file:
         return _partial(file["data"], info["media_type"], size, start, end)

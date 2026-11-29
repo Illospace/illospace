@@ -1,11 +1,11 @@
-"""Accept bounded uploads and bind each one to a page file once."""
+"""Accept uploads and store their bytes for reuse across pages."""
 
 import hashlib
 import secrets
 import struct
 from datetime import timedelta
 
-from illo.db import one
+from illo.db import all_rows, one
 from illo.ledger.tokens import digest
 from illo.tasks.pages import images, outside
 
@@ -125,13 +125,11 @@ async def create(conn, ctx, token, media_type, size, sha256):
 
 
 async def upload(conn, key, *, lock=False):
-    row = await one(conn, """SELECT id,public_id,media_type,size,sha256,uploaded_at,used_at,
+    row = await one(conn, """SELECT id,public_id,media_type,size,sha256,uploaded_at,
         expires_at<=clock_timestamp() AS expired FROM media_uploads WHERE key_hash=%s"""
         + (" FOR UPDATE" if lock else ""), (digest(key),))
     if not row or row["expired"]:
         raise UploadError(404, "The upload was not found or expired.")
-    if row["used_at"]:
-        raise UploadError(409, "The upload was already used.")
     return row
 
 
@@ -149,9 +147,7 @@ async def store(conn, ctx, key, content_type, body_bytes):
         except ValueError as exc:
             raise UploadError(415, str(exc)) from None
         await conn.execute("SELECT pg_advisory_xact_lock(18060001)")
-        used = await one(conn, """SELECT
-            (SELECT COALESCE(sum(size),0) FROM media_uploads WHERE data IS NOT NULL) +
-            (SELECT COALESCE(sum(octet_length(data)),0) FROM page_files WHERE uploaded) AS bytes""")
+        used = await one(conn, "SELECT COALESCE(sum(size),0) AS bytes FROM media_uploads WHERE data IS NOT NULL")
         if used["bytes"] + row["size"] > ctx.workspace.config.pages.media_store_mb * 1024 * 1024:
             raise UploadError(507, "The uploaded media store is full.")
         await conn.execute("UPDATE media_uploads SET data=%s,uploaded_at=clock_timestamp() WHERE id=%s",
@@ -176,11 +172,11 @@ def _field(block, part):
     return "poster" if part else block["kind"]
 
 
-async def hash_blocks(conn, token_id, blocks):
+async def hash_blocks(conn, person_id, blocks):
     result = [dict(block) for block in blocks]
     for position, part, upload_id, _ in refs(blocks):
-        row = await one(conn, "SELECT sha256,media_type FROM media_uploads WHERE public_id=%s AND token_id=%s",
-                        (upload_id, token_id))
+        row = await one(conn, "SELECT sha256,media_type FROM media_uploads WHERE public_id=%s AND person_id=%s",
+                        (upload_id, person_id))
         if not row:
             raise ValueError(f"The upload {upload_id} was not found or expired.")
         result[position][_field(result[position], part)] = row
@@ -199,34 +195,55 @@ def without_refs(blocks):
     return result
 
 
-async def bind(conn, token_id, blocks, *, task_id=None, ask_id=None, board_post_id=None):
-    # Lock shared upload IDs in the same order even when the blocks have a different order.
-    for position, part, upload_id, kind in sorted(refs(blocks), key=lambda ref: ref[2]):
-        row = await one(conn, """SELECT id,media_type,uploaded_at,used_at,
-            expires_at<=clock_timestamp() AS expired FROM media_uploads
-            WHERE public_id=%s AND token_id=%s FOR UPDATE""", (upload_id, token_id))
+async def bind(conn, person_id, blocks, *, task_id=None, ask_id=None, board_post_id=None):
+    references = refs(blocks)
+    if not references:
+        return
+    # Lock the records in the same order for each write, even when the block order differs.
+    rows = await all_rows(conn, """WITH locked AS MATERIALIZED (
+        SELECT id,public_id,media_type,uploaded_at,referenced_at,expires_at FROM media_uploads
+        WHERE person_id=%s AND public_id=ANY(%s) ORDER BY public_id FOR UPDATE
+    )
+    SELECT *, referenced_at IS NULL AND expires_at<=clock_timestamp() AS expired FROM locked""",
+        (person_id, list({ref[2] for ref in references})))
+    records = {row["public_id"]: row for row in rows}
+    for position, part, upload_id, kind in references:
+        row = records.get(upload_id)
         if not row or row["expired"]:
             raise ValueError(f"The upload {upload_id} was not found or expired.")
-        if row["used_at"]:
-            raise ValueError(f"The upload {upload_id} was already used.")
         if not row["uploaded_at"]:
             raise ValueError(f"The upload {upload_id} has no file yet.")
         if not row["media_type"].startswith(kind + "/"):
             raise ValueError(f"The upload {upload_id} is not a {kind} file.")
         await conn.execute("""INSERT INTO page_files
-            (task_id,ask_id,board_post_id,position,part,media_type,data,uploaded)
-            SELECT %s,%s,%s,%s,%s,media_type,data,true FROM media_uploads WHERE id=%s""",
-            (task_id, ask_id, board_post_id, position, part, row["id"]))
-        await conn.execute("UPDATE media_uploads SET used_at=clock_timestamp(),data=NULL WHERE id=%s",
-                           (row["id"],))
+            (task_id,ask_id,board_post_id,position,part,media_type,media_id) VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (task_id, ask_id, board_post_id, position, part, row["media_type"], row["id"]))
+    await conn.execute("""UPDATE media_uploads SET referenced_at=clock_timestamp(),unreferenced_since=NULL
+        WHERE id=ANY(%s)""", ([row["id"] for row in rows],))
 
 
 async def cleanup(ctx):
+    retention = timedelta(days=ctx.workspace.config.pages.media_retention_days)
     async with ctx.pool.connection() as conn:
-        await conn.execute("""WITH expired AS (
-            SELECT id FROM media_uploads
-            WHERE (used_at IS NULL AND expires_at<=clock_timestamp())
-                OR used_at<=clock_timestamp()-interval '7 days'
+        await conn.execute("""WITH candidates AS (
+            SELECT m.id FROM media_uploads m WHERE m.referenced_at IS NOT NULL AND m.unreferenced_since IS NULL
+                AND NOT EXISTS (SELECT 1 FROM page_files f WHERE f.media_id=m.id)
             FOR UPDATE SKIP LOCKED
         )
-        DELETE FROM media_uploads WHERE id IN (SELECT id FROM expired)""")
+        UPDATE media_uploads SET unreferenced_since=clock_timestamp() WHERE id IN (SELECT id FROM candidates)""")
+        await conn.execute("""WITH candidates AS (
+            SELECT m.id FROM media_uploads m WHERE m.unreferenced_since IS NOT NULL
+                AND EXISTS (SELECT 1 FROM page_files f WHERE f.media_id=m.id)
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE media_uploads SET unreferenced_since=NULL WHERE id IN (SELECT id FROM candidates)""")
+        await conn.execute("""WITH expired AS (
+            SELECT id FROM media_uploads
+            WHERE (referenced_at IS NULL AND expires_at<=clock_timestamp())
+                OR (referenced_at IS NOT NULL AND unreferenced_since<=clock_timestamp()-%(retention)s)
+            FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM media_uploads m USING expired e WHERE m.id=e.id
+            AND ((m.referenced_at IS NULL AND m.expires_at<=clock_timestamp())
+                OR (m.referenced_at IS NOT NULL AND m.unreferenced_since<=clock_timestamp()-%(retention)s))
+            AND NOT EXISTS (SELECT 1 FROM page_files f WHERE f.media_id=m.id)""", {"retention": retention})

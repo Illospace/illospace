@@ -425,8 +425,9 @@ It removes hidden comment markers from agent messages. Models supply a fixed blo
 The CSP permits local stylesheets, images, video, and forms. HTML responses use no-store.
 An agent can upload PNG, JPEG, WebP, and H.264 MP4 files up to 8 MiB.
 The upload key authorizes a PUT of bytes that match the declared hash, type, and size.
-Only the token that reserved the upload can attach it. Illo's own model cannot use an uploaded file.
+Only an agent token that belongs to the person who owns the upload can attach it.
 File reads check the session and the reader's access to the task, ask, or thread.
+The media ID route also gives access to the person who owns the upload.
 See `tests/safety/test_rule_01_07_10_media.py`.
 A decision needs an active session, a CSRF token, and the current version digest.
 A form must come from the page origin. The server reads `Sec-Fetch-Site` first, and `Origin` when that header is absent.

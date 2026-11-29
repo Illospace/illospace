@@ -532,8 +532,8 @@ The ledger uses these tables for pages.
 | `web_signins` | Browser request and pairing hashes, expiry, person, consent, and Slack card identity. |
 | `web_sessions` | Session token hash, person, creation, expiry, and last access. |
 | `task_pages` | One current block list per task, author, result version, and write time. Migration `1801_task_page_event.sql` adds `last_event_id`, the last task event that the writer could see. |
-| `page_files` | File bytes by task, ask, or board post and block position. Part 0 holds the main file. Part 1 holds a video poster. |
-| `media_uploads` | A token's declared uploads, with a hashed PUT key, file hash, size, type, and expiry. Pending uploads can hold bytes. On attachment, the bytes move to `page_files` in the same transaction as the page write. Illo keeps the used file hash for seven days. |
+| `page_files` | File bytes or a media record reference by task, ask, or board post and block position. Part 0 holds the main file. Part 1 holds a video poster. |
+| `media_uploads` | The owner, optional token, hashed PUT key, file hash, size, type, and bytes of each upload. The record tracks the deadline for its first reference, the last reference time, and the start of retention. |
 
 A whole-page write replaces one JSON list in one transaction. The task lock serializes writes and decisions.
 The page keeps no block history. The task keeps its existing event history.
@@ -558,6 +558,7 @@ The existing agent OAuth flow keeps its own state and behaviour.
 | `GET /t/{id}/file/{position}` | Read a repository picture or stored file through the task's visibility check. |
 | `GET /web/a/{id}/file/{position}` | Read a stored file as a signed-in request participant. |
 | `GET /web/board/t/{id}/file/{post_id}/{position}` | Read a stored file through the thread's visibility check. |
+| `GET /web/media/{media_id}` | Read an uploaded file as its owner or as a person with access to an object that refers to it. |
 | `PUT /api/media/{key}` | Receive the raw bytes of a declared upload. The URL key, declared hash, and size authorize the write. |
 | `POST /t/{id}/decide` | Call the existing Done, reopen, or message function. |
 

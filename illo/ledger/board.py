@@ -306,10 +306,10 @@ def _safe_blocks(blocks):
     return clean
 
 
-async def _request_hash(conn, token_id, request):
+async def _request_hash(conn, person_id, request):
     # The source reference selects the receipt. It has never been part of the request digest.
     body = {key: value for key, value in request.items() if key != "source_ref"}
-    body["blocks"] = await media.hash_blocks(conn, token_id, body["blocks"])
+    body["blocks"] = await media.hash_blocks(conn, person_id, body["blocks"])
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
@@ -362,7 +362,7 @@ async def preflight_post_images(conn, workspace, token, request, blocks):
     reader = await _reader(conn, workspace, token)
     source_ref = request["source_ref"]
     if source_ref is not None:
-        request_hash = await _request_hash(conn, reader.token_id, request)
+        request_hash = await _request_hash(conn, reader.person_id, request)
         replay = await _replay(conn, reader, source_ref, request_hash)
         if replay:
             return replay, False
@@ -435,7 +435,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
     }
     request_hash = None
     if source_ref is not None:
-        request_hash = await _request_hash(conn, reader.token_id, request)
+        request_hash = await _request_hash(conn, reader.person_id, request)
         replay = await _replay(conn, reader, source_ref, request_hash)
         if replay:
             if prepared is not None:
@@ -511,7 +511,7 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
     await _record_mutation(conn, reader)
     if files:
         await outside.replace(conn, files, board_post_id=row["id"])
-    await media.bind(conn, reader.token_id, blocks, board_post_id=row["id"])
+    await media.bind(conn, reader.person_id, blocks, board_post_id=row["id"])
     return _receipt(row)
 
 
@@ -551,13 +551,15 @@ def _redact_blocks(value):
     return value
 
 
-def _read_block(block, stored, poster):
+def _read_block(block, stored, poster, media_id):
+    uploaded = {"media_id": media_id} if media_id is not None else {}
     if block["kind"] == "video":
         return {"kind": "video", "title": block.get("title", ""), "description": block["description"],
-                "stored": stored, "poster": poster}
+                "stored": stored, "poster": poster, **uploaded}
     if block["kind"] != "image":
         return _redact_blocks(block)
-    result = {"kind": "image", "alt": block.get("alt", ""), "caption": block.get("caption", ""), "stored": stored}
+    result = {"kind": "image", "alt": block.get("alt", ""), "caption": block.get("caption", ""),
+              "stored": stored, **uploaded}
     if block.get("image_link") and (link := block.get("image", {}).get("url")) and safe_url(link) and link.startswith("https://"):
         result["link"] = link
     return result
@@ -575,7 +577,8 @@ async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state
         ARRAY(SELECT row_to_json(page) FROM (
             SELECT p.id,p.thread_id,p.at,p.actor,p.is_human,p.provenance,p.kind,p.text,
                 p.blocks,p.mentions,p.reply_to_post_id,p.ask_id,
-                ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id AND f.part=0) AS file_positions,
+                (SELECT COALESCE(jsonb_object_agg(f.position,m.public_id),'{{}}') FROM page_files f
+                    LEFT JOIN media_uploads m ON m.id=f.media_id WHERE f.board_post_id=p.id AND f.part=0) AS files,
                 ARRAY(SELECT f.position FROM page_files f WHERE f.board_post_id=p.id AND f.part=1) AS poster_positions
             FROM board_posts p WHERE p.thread_id=b.id AND p.id>%(after)s
             ORDER BY p.id LIMIT %(limit)s
@@ -587,9 +590,9 @@ async def read(conn, *, workspace, token, thread_id=None, after_post_id=0, state
 
     people = {p["key"]: p for p in await all_rows(conn, "SELECT key,name FROM people")}
     for post in row["posts"]:
-        positions = set(post.pop("file_positions"))
+        files = post.pop("files")
         posters = set(post.pop("poster_positions"))
-        post["blocks"] = [_read_block(block, position in positions, position in posters)
+        post["blocks"] = [_read_block(block, str(position) in files, position in posters, files.get(str(position)))
                           for position, block in enumerate(post["blocks"])]
         post["actor_label"] = asdict(actor_label(workspace, people, post))
     return {"thread": await _thread_result_with_episode(conn, row, workspace), "posts": row["posts"],

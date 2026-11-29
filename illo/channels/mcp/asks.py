@@ -161,7 +161,7 @@ async def create(ctx, args: dict) -> dict:
             source_ref=source_ref,
         )
         await outside.replace(ctx.conn, files, ask_id=row["id"])
-        await media.bind(ctx.conn, ctx.token["id"], args["blocks"], ask_id=row["id"])
+        await media.bind(ctx.conn, ctx.token["person_id"], args["blocks"], ask_id=row["id"])
         if doors.coordinator_active(ctx.app.workspace):
             await doors.attach_ask_to_board(
                 ctx.conn, ctx.app.workspace, row, token=ctx.token, lane=lane, owner=person

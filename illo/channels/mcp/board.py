@@ -124,7 +124,8 @@ def tools(factory):
             ("board_post", Post, board.post, "write_internal",
              "Start a topic, post to a task or GitHub issue, or reply in a thread. Use source_ref "
              "to retry the same post. For decision_needed, mention a person and provide a question, "
-             "two to five options, and the recommended option ID. Use media_upload to attach an image or video."),
+             "two to five options, and the recommended option ID. Use media_upload to attach an image or video. "
+             "Reuse a media ID from any agent token of the same person."),
             ("board_ack", Ack, board.ack, "write_internal",
              "Acknowledge your mentions by post ID, or through a post in a thread."),
             ("board_resolve", Resolve, board.resolve, "write_internal",

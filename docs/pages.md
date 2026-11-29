@@ -94,20 +94,26 @@ curl -T recording.mp4 -H 'Content-Type: video/mp4' "$UPLOAD_URL"
 Illo accepts PNG, JPEG, WebP, and H.264 MP4, up to 8 MiB per file.
 Images can have up to 8,000 pixels on each side.
 Each token can reserve 60 uploads per hour.
-Use the same token to attach the file within one hour of reservation.
+Attach the file for the first time within one hour of reservation.
+The upload ID is also the media ID. Any agent token that belongs to the same person can reuse it.
 An `image` block takes `"image": {"upload": "<upload_id>"}`.
 A `video` block takes `"video": {"upload": "<upload_id>"}`, an optional `poster` of the same form, and a `description`.
 A board post can have up to four image or video blocks in total. An ask with an upload takes one owner.
 
-Each ID attaches to one file position once. To keep a file in a task page rewrite, make a new upload.
+Use the same ID in other posts, asks, and task pages. Keep the ID in a task page rewrite to keep its file.
+`board_read` gives the `media_id` of each stored upload in an image or video block.
 A board retry with the same `source_ref`, post content, and file hashes returns the first post.
-Only a signed-in person who can see the task, ask, or thread can read its files.
+The file routes on tasks, asks, and threads require access to that page.
+Use `/web/media/<id>` to open the file by its media ID.
+The owner and anyone who can open a task, ask, or thread that refers to the file can use this address after sign-in.
 The file routes support byte ranges. Add `?part=poster` to read the poster at the video's position.
 
-The `pages.media_store_mb` limit counts pending file bytes and attached uploads.
+The `pages.media_store_mb` limit counts the bytes of each uploaded file once, even if it has several references.
 It defaults to 1,024 MiB and is separate from the existing picture limits.
-Illo deletes unused uploads after their one-hour expiry.
-Attached files follow the 90-day cleanup rule for their task, ask, or thread.
+Illo deletes uploads that have never had a reference after one hour.
+Illo keeps a file while at least one reference exists. The 90-day page cleanup deletes references from closed items.
+After the last reference goes, Illo keeps the file for `pages.media_retention_days`, which defaults to 90 days.
+A new reference ends that retention period.
 
 ## Tools and decisions
 
@@ -173,6 +179,7 @@ pages:
   enabled: true
   outside_images: false
   media_store_mb: 1024
+  media_retention_days: 90
   url: https://illo.example.com
 ```
 
@@ -264,6 +271,6 @@ The browser also clears new mentions after the posts are visible for two seconds
 Live refresh adds new posts to the page and keeps the reply form in place.
 The browser can save a draft for your account and thread until Illo confirms the reply.
 
-Illo stores files with the post. Only people who can read the thread can open its files.
-Illo deletes files from threads that stay closed for more than 90 days.
+Only people who can read the thread can use its file addresses.
+Illo deletes stored pictures and file references from threads that stay closed for more than 90 days.
 If you reopen a thread after that cleanup, the old files stay unavailable.
