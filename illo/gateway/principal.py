@@ -86,6 +86,19 @@ async def resolve(conn, event, workspace) -> Authority | None:
         if token:
             return Authority(f"person:{token['person_key']}", "agent_request", token["person_id"])
         return None
+    if event.channel == "watch":
+        watch_id = event.payload.get("watch_id")
+        if type(watch_id) is not int or not 0 < watch_id < 2**63:
+            return None
+        watch = await one(conn, "SELECT visibility, owner_person_id, state FROM illo_watches WHERE id=%s", (watch_id,))
+        if not watch or watch["state"] != "firing":
+            return None
+        if watch["visibility"] == "team":
+            return Authority("team", "routine")
+        owner = await one(conn, "SELECT id, key, active FROM people WHERE id=%s", (watch["owner_person_id"],))
+        if owner and owner["active"]:
+            return Authority(f"person:{owner['key']}", "person_dm", owner["id"], personal_read=True)
+        return None
     if event.channel == "signals":
         return Authority("team", "tainted", tainted=True)
     return None

@@ -27,8 +27,13 @@ search_all: Search everything this run can see, ranked by match and recency. Opt
 search_get: Read one search result in full by its `source_ref` from `search_all`. A long text comes in pages of 6,000 characters: pass `offset` to read on.
 skills_get: Read the steps of one team skill by its name
 slack_list_channels: List configured and public team Slack channels where Illo can post (returns channel ids and #names). Call this before `slack_post_channel` when the channel is not specified.
+slack_post_channel: Post in a configured team channel (`channel`: its id or #name; `thread_ts` to answer in a thread). Call `slack_list_channels` first if the channel is not specified. Routine updates in agent requests post automatically after safety review; risky messages or posts after a personal or private read become a draft card.
+slack_read_thread: Read the current Slack thread, or a thread in a configured channel: `channel` is the channel id and `thread_ts` the timestamp of its first message. Pass `offset` for more messages.
 slack_send_dm: Send a Slack DM to one team member (`person`: a person key or name). For a question that needs an answer, use `asks_create` instead. Routine updates in agent requests send automatically after safety review; risky messages or posts after a personal read become a draft card. At most 3 per run.
 task_get: Read the task brief, result, links, pieces, checks, events, silent_hours, and last wake result before you answer.
 task_list: Read filtered tasks with the holder, state, waits_for, silent_hours, and open piece count. Use mine=true for tasks that wait for you, tasks you hold, and tasks your agents hold.
 team_snapshot: Read the team brief snapshot: Done, Waiting on people, Stuck, In work, and recent team-visible board threads since the last brief. It never reads private tasks, private threads, or personal asks.
+watch_cancel: Cancel an armed follow-up watch by `id`.
+watch_list: List follow-up watches visible to this run (defaults to `state='armed'`).
+watch_set: Arm a follow-up alarm so Illo wakes up later and decides naturally whether to reach out. Use `target_kind='task'` (`events`: returned, done, wake_failed, escalated, question, cancelled), `'board_thread'` (`events`: resolved, stalled, new_post), or `'timer'` (`after_minutes` or ISO `wake_at`). Setting a watch on a task upgrades any automatic watch on it.
 web_read_public_page: Read one public web page whose URL is in the run message, or the root page of that host. In a run from outside text, only the first URL of the message, once. Refused after this run read personal data.

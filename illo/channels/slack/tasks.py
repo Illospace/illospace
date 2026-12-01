@@ -231,6 +231,17 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
     if came_back and await _page_comes(ctx, conn, row, came_back):
         # Not an error: the pending marker stays. One message then opens the page with the work on it.
         return True
+    from illo.routines.watches import watch_disposition
+
+    disposition = await watch_disposition(conn, row, events)
+    if disposition == "hold":
+        # Wait for Illo's follow-up watch to wake up; mechanical Slack card stays ready as fallback.
+        return True
+    if disposition == "handled" and not state["card"]:
+        if events:
+            await _set_field(conn, task_id, "sent_event_id", events[-1]["id"])
+        await _clear_pending(conn, task_id, pending_version)
+        return
     reminder = next((e for e in reversed(events) if e["kind"] == "reminded"
                      and e["data"].get("to") == target), None)
     if reminder and (not in_window(ctx.workspace, person) or

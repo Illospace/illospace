@@ -99,9 +99,9 @@ async def test_profiles_hide_slack_writes_and_all_slack_from_taint(app, rpc):
             )
             token = await runs.mint_token(conn, run["id"], 60)
         names = {t["name"] for t in (await rpc(token, "tools/list")).json()["result"]["tools"]}
-        assert ("slack_post_channel" in names) == (profile == "agent_request")
+        assert ("slack_post_channel" in names) == (profile in {"routine", "agent_request"})
         assert ("slack_send_dm" in names) == (profile in {"routine", "agent_request"})
-        assert ("slack_read_thread" in names) == (profile in {"team_channel", "agent_request"})
+        assert ("slack_read_thread" in names) == (profile in {"team_channel", "routine", "agent_request"})
 
 
 async def test_agent_request_slack_post_channel_draft_mode_with_clean_card(app, rpc, slack_client):

@@ -331,7 +331,7 @@ def register(registry: Registry) -> None:
             post_handler,
             "Post in a configured team channel (`channel`: its id or #name; `thread_ts` to answer in a thread). Call `slack_list_channels` first if the channel is not specified. Routine updates in agent requests post automatically after safety review; risky messages or posts after a personal or private read become a draft card.",
             PostChannel,
-            profiles=frozenset({"person_dm", "agent_request"}),
+            profiles=frozenset({"person_dm", "routine", "agent_request"}),
             preflight=post_preflight,
         )
     )
@@ -345,6 +345,6 @@ def register(registry: Registry) -> None:
             read_handler,
             "Read the current Slack thread, or a thread in a configured channel: `channel` is the channel id and `thread_ts` the timestamp of its first message. Pass `offset` for more messages.",
             ReadThread,
-            profiles=frozenset({"person_dm", "team_channel", "agent_request", "board_coordinator"}),
+            profiles=frozenset({"person_dm", "team_channel", "routine", "agent_request", "board_coordinator"}),
         )
     )
