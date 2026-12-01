@@ -138,15 +138,35 @@ async def lists(ctx, args):
             "lists": [entry.model_dump(exclude={"path"} | (set() if args.get("key") else {"body"})) for entry in entries]}
 
 
-async def create_for(conn, workspace, viewer, args):
+async def create_for(conn, workspace, viewer, args, *, origin=None, arm_watch=False):
+    from illo.db import one
+    from illo.ledger import watches
+
     async with conn.transaction():
         row = await ledger.create(conn, workspace=workspace, viewer=viewer, list_key=args["list"],
             title=args["title"], brief=args.get("brief", ""), holder=args.get("holder"),
-            due_at=due(args.get("due")), parent_id=args.get("parent"), links=args.get("links"))
+            due_at=due(args.get("due")), parent_id=args.get("parent"), links=args.get("links"),
+            origin=origin)
         for piece in args.get("pieces", []):
             await ledger.create(conn, workspace=workspace, viewer=viewer, list_key=args["list"],
                 title=piece["title"], brief=piece.get("brief", ""), holder=piece.get("holder"),
-                due_at=due(piece.get("due")), parent_id=row["id"], links=piece.get("links"))
+                due_at=due(piece.get("due")), parent_id=row["id"], links=piece.get("links"),
+                origin=origin)
+        if arm_watch and origin:
+            parent_watched = False
+            if row.get("parent_id"):
+                parent_watched = bool(await one(
+                    conn,
+                    "SELECT 1 FROM illo_watches WHERE target_kind='task' AND target_id=%s AND state IN ('armed', 'firing') LIMIT 1",
+                    (row["parent_id"],),
+                ))
+            if not parent_watched:
+                await watches.arm_auto_task_watch(
+                    conn,
+                    task_row=row,
+                    origin=origin,
+                    created_by=viewer.actor,
+                )
         return row
 
 
@@ -157,7 +177,13 @@ async def handle(ctx, name, args):
         viewer = await run_viewer(ctx)
         common = {"workspace": ctx.app.workspace, "viewer": viewer}
         if name == "task_create":
-            row = await create_for(ctx.conn, ctx.app.workspace, viewer, args)
+            from illo.ledger import watches
+
+            origin = await watches.extract_origin(ctx.conn, ctx.app.workspace, ctx.run)
+            arm_watch = ctx.run.get("profile") in {"person_dm", "team_channel", "routine"}
+            row = await create_for(
+                ctx.conn, ctx.app.workspace, viewer, args, origin=origin, arm_watch=arm_watch
+            )
         elif name == "task_list":
             values = {("list_key" if k == "list" else "parent_id" if k == "parent" else k): v for k, v in args.items()}
             if values.pop("mine", False):

@@ -313,7 +313,7 @@ async def settle_review(conn, seen, results, *, workspace, ctx=None):
 
 @_mutation
 async def create(conn, *, workspace, viewer, list_key, title, brief="", holder=None,
-                 due_at=None, parent_id=None, links=None, use_default=True):
+                 due_at=None, parent_id=None, links=None, use_default=True, origin=None):
     await _identity(conn, viewer)
     entry = list_config(workspace, list_key, viewer)
     holder = (holder or entry.default_holder) if use_default else holder
@@ -332,11 +332,12 @@ async def create(conn, *, workspace, viewer, list_key, title, brief="", holder=N
     owner = await one(conn, "SELECT id FROM people WHERE key=%s AND active", (entry.owner,)) if entry.owner else None
     row = await one(conn, """INSERT INTO tasks
         (list_key,title,brief,holder,holder_since,handed_by,waits_for,due_at,parent_id,links,
-         created_by,owner_person_id,visibility)
-        VALUES (%s,%s,%s,%s,CASE WHEN %s::text IS NOT NULL THEN now() END,%s,%s,%s,%s,%s,%s,%s,%s)
+         created_by,owner_person_id,visibility,origin)
+        VALUES (%s,%s,%s,%s,CASE WHEN %s::text IS NOT NULL THEN now() END,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         RETURNING *""", (list_key, title, brief, holder, holder, viewer.actor if holder else None,
                             holder, due_at, parent_id, Jsonb(links or []), viewer.actor,
-                            owner["id"] if owner else None, "private" if owner else "team"))
+                            owner["id"] if owner else None, "private" if owner else "team",
+                            Jsonb(origin) if origin is not None else None))
     await _ticket_links(conn, row, workspace)
     await _event(conn, row, viewer.actor, "created", title)
     if holder:

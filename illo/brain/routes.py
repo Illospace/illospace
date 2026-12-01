@@ -30,7 +30,7 @@ def run_kind(event, authority, *, deep: bool) -> RunKind:
     channel, profile = event.channel, authority.profile
     if channel in {"slack", "email"} and profile in {"person_dm", "team_channel"}:
         return profile
-    if channel == "routine":
+    if channel in {"routine", "watch"}:
         return "routine"
     if channel in {"digest", "team_digest"}:
         return "digest"

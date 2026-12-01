@@ -36,7 +36,17 @@ async def run_viewer(ctx):
     if run["profile"] in {"person_dm", "team_channel"}:
         if not person:
             raise TaskError("The run needs an identified person.")
+        is_watch = False
+        if run["profile"] == "person_dm" and run.get("event_id"):
+            ev = await one(ctx.conn, "SELECT channel FROM events WHERE id=%s", (run["event_id"],))
+            is_watch = bool(ev and ev["channel"] == "watch")
         # These profiles use the person's own request. Their Done confirmation counts as a person's confirmation.
-        return Viewer(person["key"], "person:" + person["key"], human=True, team_only=run["profile"] == "team_channel")
+        # Unattended watch wakes keep read visibility for private tasks without forging human confirmation.
+        return Viewer(
+            person["key"],
+            "person:" + person["key"],
+            human=not is_watch,
+            team_only=run["profile"] == "team_channel",
+        )
     return Viewer(person["key"] if person else None,
                   "person:" + person["key"] if person else "code", team=not person)

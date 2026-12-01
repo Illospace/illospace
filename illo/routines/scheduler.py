@@ -111,6 +111,9 @@ async def setup(ctx) -> None:
 
         ctx.every(board.coordinator.tick_seconds, coordinate_board)
         ctx.every(board.coordinator.send_tick_seconds, deliver_board)
+    from illo.routines import watches
+
+    await watches.setup(ctx)
     ctx.gateway.register("routine", RoutineAdapter(ctx))
     ctx.draft_performers["routine_delivery"] = perform_delivery
 

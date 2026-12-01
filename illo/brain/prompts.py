@@ -28,6 +28,7 @@ CHANNEL_NAMES = {
     "mcp": "the MCP endpoint for agents",
     "signals": "the signal intake",
     "routine": "a routine",
+    "watch": "a follow-up watch",
     "digest": "the morning brief, sent to the person's DM",
 }
 
