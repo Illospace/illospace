@@ -105,7 +105,7 @@ async def referencing_saved(
     after_id: int | None = None,
     limit: int = 20,
 ) -> list[dict]:
-    """Find newer saved items visible to `principal` that name `target_ref` as a source."""
+    """Find newer team-visible saved items readable by `principal` that name `target_ref`."""
     import re
 
     pattern = rf"(^|[^A-Za-z0-9_:])({re.escape(target_ref)})($|[^A-Za-z0-9_])"
@@ -116,9 +116,9 @@ async def referencing_saved(
                i.owner_person_id,i.visibility,i.links,i.meta,i.source_at
         FROM items i
         WHERE i.kind='saved'
+          AND i.visibility='team'
           AND i.source_ref <> %s
-          AND (i.visibility='team' OR i.owner_person_id=
-            (SELECT id FROM people WHERE 'person:' || key=%s AND active))
+          AND (%s = 'team' OR EXISTS (SELECT 1 FROM people WHERE 'person:' || key=%s AND active))
           AND (
             %s::timestamptz IS NULL
             OR COALESCE(i.source_at, i.created_at) > %s
@@ -135,6 +135,7 @@ async def referencing_saved(
         (
             target_ref,
             principal,
+            principal,
             after_at,
             after_at,
             after_id,
@@ -146,4 +147,3 @@ async def referencing_saved(
             max(1, min(limit, 50)),
         ),
     )
-

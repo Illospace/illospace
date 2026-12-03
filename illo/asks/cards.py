@@ -130,10 +130,7 @@ def looks_done_text(ev: dict) -> str:
         ref = escape(ev.get("ref") or "saved item")
         title = escape(ev.get("title") or "")
         when = format_utc(ev.get("created_at"))
-        url = ev.get("url")
         label = f"{ref} — {title}" if title and title != ev.get("ref") else ref
-        if url:
-            label = f"<{escape(url).replace('|', '%7C')}|{label}>"
         tail = f" ({when})." if when else "."
         return f"Looks done: newer item {label}{tail}"
     ref = ev.get("url") or ev.get("ref") or ""
@@ -191,15 +188,16 @@ def ask_card(ask: dict, now: datetime | None = None) -> list[dict]:
             if links:
                 blocks.append(section(links))
     if ask["state"] == "open":
-        if ask.get("looks_done_at") and isinstance(ask.get("looks_done_evidence"), dict):
-            ev_key = str(ask["looks_done_evidence"].get("key") or "")
+        from illo.asks.evidence import mark_token
+
+        if token := mark_token(ask):
             blocks.append(section(looks_done_text(ask["looks_done_evidence"])))
             blocks.append(
                 {
                     "type": "actions",
                     "elements": [
-                        button("Done", f"ask:{ask['id']}:done", True, value=ev_key),
-                        button("Still open", f"ask:{ask['id']}:still_open", value=ev_key),
+                        button("Done", f"ask:{ask['id']}:done", True, value=token),
+                        button("Still open", f"ask:{ask['id']}:still_open", value=token),
                     ],
                 }
             )

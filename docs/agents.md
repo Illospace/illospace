@@ -383,8 +383,8 @@ Open asks with a lane still close automatically when their lane ends.
 Open asks without a lane are never answered silently, so Illo periodically checks for completion evidence instead:
 
 - If `source_ref` or `proof` names a GitHub issue or pull request in a repository configured under `github.repositories`, Illo marks the ask as looking done when the issue closes as completed or the pull request merges. Open issues, issues closed without a `completed` reason (such as `not_planned`), and pull requests closed without merging do not mark the ask. If a marked issue reopens, Illo clears the mark automatically.
-- If `source_ref` is `saved:<number>` (including multi-owner `<source_ref>:<owner>` keys), Illo marks the ask as looking done when a newer saved item (newer than both the ask and the original item) visible to both the owner and requester names that `saved:<number>` in its title, body, or links.
-- When marked, the Slack card and request page show the evidence link and time with **Done** and **Still open** buttons bound to that evidence key. **Done** records a person answer with the evidence link; **Still open** clears the mark and remembers that evidence key so it never marks the ask again.
+- If `source_ref` is `saved:<number>` (including multi-owner `<source_ref>:<owner>` keys), Illo marks the ask as looking done when a newer team-visible saved item (newer than both the ask and the original item) readable by the owner names that `saved:<number>` in its title, body, or links.
+- When marked, the Slack card and request page show the evidence (GitHub link or saved-item reference and title) and time with **Done** and **Still open** buttons bound to that evidence key and mark version. **Done** records a person answer with the evidence (GitHub URL or `saved:<id>` and title); **Still open** clears the mark and remembers that evidence key so it never marks the ask again.
 - An open ask with no lane, no `due_at`, and no evidence open for 7 days sends one reminder offering **Done**, **Still open**, and **Cancel**.
 
 ### `ask_list`

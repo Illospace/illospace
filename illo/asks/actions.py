@@ -66,12 +66,14 @@ async def handle(ctx, person, action):
     stale_evidence = False
     async with ctx.pool.connection() as conn:
         ask = await board.lock_for_ask(conn, ask_id)
+        if not ask:
+            return
         allowed_dm = (
             in_card_or_reminder_dm(person, action, ask)
             if operation in {"age_done", "age_still_open", "age_cancel"}
             else in_card_dm(person, action, ask)
         )
-        if not ask or not allowed_dm:
+        if not allowed_dm:
             return
         from_reminder = bool(action.get("message_ts") and action.get("message_ts") != ask.get("slack_ts"))
         if not await is_live(conn, ask):
@@ -79,13 +81,13 @@ async def handle(ctx, person, action):
             if from_reminder:
                 reminder_reply_update = notice
         elif operation in {"done", "still_open"}:
-            current_key = (
-                ask["looks_done_evidence"].get("key")
-                if ask.get("looks_done_at") and isinstance(ask.get("looks_done_evidence"), dict)
-                else None
-            )
-            clicked_key = action.get("value") or ""
-            if not current_key or not clicked_key or clicked_key != current_key:
+            current_token = evidence.mark_token(ask)
+            clicked_token = action.get("value") or ""
+            if not current_token or not clicked_token or clicked_token != current_token:
+                stale_evidence = True
+            elif not await evidence.github_evidence_still_qualifies(conn, ask):
+                current_key = ask["looks_done_evidence"]["key"]
+                await asks.clear_looks_done(conn, ask_id, expected_key=current_key)
                 stale_evidence = True
             elif operation == "done":
                 done_text = evidence.done_answer_text(ask)
@@ -107,6 +109,7 @@ async def handle(ctx, person, action):
                         return
                     scout_finding = answered.get("scout_task_finding")
             else:
+                current_key = ask["looks_done_evidence"]["key"]
                 await asks.dismiss_looks_done(
                     conn, ask_id, person_id=person["id"], expected_key=current_key
                 )

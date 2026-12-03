@@ -16,14 +16,16 @@ from illo.ledger import github as github_ledger
 
 log = logging.getLogger(__name__)
 
-_URL_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'()\[\]{}]+")
+_URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _GITHUB_PATH_RE = re.compile(
     r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9]\d*)(?:/.*)?"
 )
+_GITHUB_URL_OWNER_SUFFIX_RE = re.compile(r"(/(?:issues|pull)/[1-9]\d*):[a-z][a-z0-9_-]*$")
 _FULL_REF_RE = re.compile(
     r"(?<![\w/.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)[#:]([1-9]\d*)(?!\w)"
 )
 _SHORT_REF_RE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+)#([1-9]\d*)(?!\w)")
+_SAVED_SOURCE_REF_RE = re.compile(r"saved:([1-9][0-9]*)(?::[a-z][a-z0-9_-]*)?")
 _RESERVED_PREFIXES = frozenset({"saved", "ask", "board", "lane", "task"})
 _MAX_REF_NUMBER = 1_000_000_000
 _MISS_TTL_SECONDS = 300.0
@@ -60,51 +62,36 @@ def _parse_positive_int(value) -> int | None:
     return None
 
 
-def _strip_owner_suffix(source_ref: str, owner_key: str | None) -> str:
-    if owner_key:
-        suffix = f":{owner_key}"
-        if source_ref.endswith(suffix):
-            return source_ref[: -len(suffix)]
-    return source_ref
-
-
-def _normalize_saved_source_ref(source_ref: str | None, owner_key: str | None) -> str | None:
+def _normalize_saved_source_ref(source_ref: str | None) -> str | None:
     if not isinstance(source_ref, str) or not source_ref:
         return None
-    candidate = source_ref
-    if not proof.saved_ref(candidate):
-        stripped = _strip_owner_suffix(candidate, owner_key)
-        if not proof.saved_ref(stripped):
-            return None
-        candidate = stripped
-    return candidate if _parse_ref_number(candidate[6:]) is not None else None
+    match = _SAVED_SOURCE_REF_RE.fullmatch(source_ref)
+    if not match:
+        return None
+    digits = match.group(1)
+    return f"saved:{digits}" if _parse_ref_number(digits) is not None else None
 
 
-def extract_github_refs(
-    ask: dict, configured_repos: list[str]
-) -> list[tuple[str, int, str | None]]:
+def extract_github_refs(ask: dict, configured_repos: list[str]) -> list[tuple[str, int]]:
     """Extract GitHub issue/PR references in configured repositories from source_ref and proof."""
     if not configured_repos:
         return []
     by_full, by_short = _repo_lookup(configured_repos)
-    found: dict[tuple[str, int], tuple[str, int, str | None]] = {}
+    found: dict[tuple[str, int], tuple[str, int]] = {}
 
-    def record(repo: str, number: int, kind_hint: str | None) -> None:
+    def record(repo: str, number: int) -> None:
         key = (repo.lower(), number)
-        existing = found.get(key)
-        if existing is None:
-            found[key] = (repo, number, kind_hint)
-        elif existing[2] is None and kind_hint is not None:
-            found[key] = (existing[0], number, kind_hint)
+        if key not in found:
+            found[key] = (repo, number)
 
     def scan_text(text: str) -> None:
         masked_parts: list[str] = []
         last_end = 0
-        for match in _URL_TOKEN_RE.finditer(text):
+        for match in _URL_SPAN_RE.finditer(text):
             masked_parts.append(text[last_end : match.start()])
             masked_parts.append(" ")
             last_end = match.end()
-            token = match.group(0).rstrip(".,;:!?")
+            token = match.group(0).rstrip(".,;:!?)]}>\"'")
             try:
                 parts = urlsplit(token)
             except ValueError:
@@ -117,8 +104,7 @@ def extract_github_refs(
             repo = by_full.get(path_match.group(1).lower())
             num = _parse_ref_number(path_match.group(3))
             if repo and num is not None:
-                kind = "pull" if path_match.group(2) == "pull" else "issue"
-                record(repo, num, kind)
+                record(repo, num)
         masked_parts.append(text[last_end:])
         non_url_text = "".join(masked_parts)
 
@@ -126,12 +112,12 @@ def extract_github_refs(
             repo = by_full.get(match.group(1).lower())
             num = _parse_ref_number(match.group(2))
             if repo and num is not None:
-                record(repo, num, None)
+                record(repo, num)
         for match in _SHORT_REF_RE.finditer(non_url_text):
             repo = by_short.get(match.group(1).lower())
             num = _parse_ref_number(match.group(2))
             if repo and num is not None:
-                record(repo, num, None)
+                record(repo, num)
 
     def walk(node) -> None:
         if isinstance(node, str):
@@ -139,17 +125,17 @@ def extract_github_refs(
         elif isinstance(node, dict):
             raw_repo = node.get("repo")
             if isinstance(raw_repo, str) and (repo := by_full.get(raw_repo.lower())):
-                for key, kind in (
-                    ("issue", "issue"),
-                    ("issue_number", "issue"),
-                    ("pr", "pull"),
-                    ("pr_number", "pull"),
-                    ("pull", "pull"),
-                    ("pull_number", "pull"),
-                    ("number", None),
+                for key in (
+                    "issue",
+                    "issue_number",
+                    "pr",
+                    "pr_number",
+                    "pull",
+                    "pull_number",
+                    "number",
                 ):
                     if (num := _parse_positive_int(node.get(key))) is not None:
-                        record(repo, num, kind)
+                        record(repo, num)
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -159,7 +145,7 @@ def extract_github_refs(
     if isinstance(ask.get("source_ref"), str):
         raw_source_ref = ask["source_ref"]
         if raw_source_ref.startswith(("http://", "https://")):
-            raw_source_ref = _strip_owner_suffix(raw_source_ref, ask.get("owner_key"))
+            raw_source_ref = _GITHUB_URL_OWNER_SUFFIX_RE.sub(r"\1", raw_source_ref)
         scan_text(raw_source_ref)
     if ask.get("proof"):
         walk(ask["proof"])
@@ -171,6 +157,14 @@ def _github_link_entry(lane: dict) -> dict | None:
         if isinstance(entry, dict) and entry.get("kind") == "github":
             return entry
     return None
+
+
+def _lane_needs_github_refresh(lane: dict | None) -> bool:
+    """Return True when a lane is missing or lacks item_type from an older sync."""
+    if lane is None:
+        return True
+    gh_link = _github_link_entry(lane)
+    return gh_link is None or not gh_link.get("item_type")
 
 
 def github_evidence_from_lane(lane: dict | None, repo: str, number: int) -> dict | None:
@@ -209,6 +203,48 @@ def github_evidence_from_lane(lane: dict | None, repo: str, number: int) -> dict
     }
 
 
+def mark_token(ask: dict) -> str | None:
+    """Bind Done/Still-open clicks to both the evidence key and the mark version."""
+    looks_done_at = ask.get("looks_done_at")
+    ev = ask.get("looks_done_evidence")
+    if not looks_done_at or not isinstance(ev, dict):
+        return None
+    key = ev.get("key")
+    if not isinstance(key, str) or not key:
+        return None
+    stamp = (
+        looks_done_at.astimezone(UTC).isoformat()
+        if isinstance(looks_done_at, datetime)
+        else str(looks_done_at)
+    )
+    return f"{key}@{stamp}"
+
+
+async def github_evidence_still_qualifies(conn, ask: dict) -> bool:
+    """Under the ask lock, re-read the GitHub lane and require it still qualifies."""
+    ev = ask.get("looks_done_evidence")
+    if not ask.get("looks_done_at") or not isinstance(ev, dict):
+        return False
+    kind = ev.get("kind")
+    if kind not in {"github_issue", "github_pr"}:
+        return True
+    key = ev.get("key")
+    if not isinstance(key, str) or not key.startswith("github:"):
+        return False
+    ext_id = key[len("github:") :]
+    repo, sep, raw_num = ext_id.rpartition("#")
+    num = _parse_ref_number(raw_num) if sep else None
+    if not repo or num is None:
+        return False
+    lane = await one(
+        conn,
+        "SELECT * FROM lanes WHERE source='github' AND lower(external_id)=%s",
+        (ext_id.lower(),),
+    )
+    fresh = github_evidence_from_lane(lane, repo, num)
+    return fresh is not None and fresh["kind"] == kind
+
+
 def _miss_cache(ctx) -> dict[tuple[str, int], float]:
     cache = getattr(ctx, "_evidence_github_misses", None)
     if cache is None:
@@ -217,27 +253,31 @@ def _miss_cache(ctx) -> dict[tuple[str, int], float]:
     return cache
 
 
-async def _fetch_github_item(
-    ctx,
-    repo: str,
-    number: int,
-    kind_hint: str | None,
-    *,
-    remote_budget: dict[str, int],
-) -> dict | None:
+def _attempt_cache(ctx) -> dict[tuple[str, int], float]:
+    cache = getattr(ctx, "_evidence_github_attempts", None)
+    if cache is None:
+        cache = {}
+        ctx._evidence_github_attempts = cache
+    return cache
+
+
+def _record_attempt(ctx, key: tuple[str, int]) -> None:
+    attempts = _attempt_cache(ctx)
+    prev = getattr(ctx, "_evidence_last_attempt_ts", 0.0)
+    ts = max(time.monotonic(), prev + 1e-6)
+    ctx._evidence_last_attempt_ts = ts
+    attempts[key] = ts
+
+
+async def _fetch_github_item(ctx, repo: str, number: int) -> dict | None:
     client = ctx.github_client
     if not client:
         return None
-    cache = _miss_cache(ctx)
+    misses = _miss_cache(ctx)
     key = (repo.lower(), number)
-    now = time.monotonic()
-    if (last_miss := cache.get(key)) is not None and now - last_miss < _MISS_TTL_SECONDS:
-        return None
-    if remote_budget["remaining"] <= 0:
-        return None
-    remote_budget["remaining"] -= 1
+    _record_attempt(ctx, key)
 
-    async def safe_get_issue():
+    async def fetch():
         try:
             return await client.get_issue(repo, number)
         except GitHubError as exc:
@@ -245,117 +285,49 @@ async def _fetch_github_item(
                 return None
             raise
 
-    async def safe_get_pull():
-        try:
-            return await client.get_pull(repo, number)
-        except GitHubError as exc:
-            if exc.status in {404, 410}:
-                return None
-            raise
-
-    async def fetch():
-        if kind_hint == "pull":
-            result = await safe_get_pull()
-            if result is None:
-                result = await safe_get_issue()
-            return result
-        result = await safe_get_issue()
-        if result is None:
-            return await safe_get_pull()
-        if "pull_request" in result and "merged" not in result:
-            detail = await safe_get_pull()
-            if detail:
-                return {**result, **detail, "pull_request": result["pull_request"]}
-        return result
-
     try:
         item = await asyncio.wait_for(fetch(), timeout=_REMOTE_FETCH_TIMEOUT_SECONDS)
     except Exception:
         log.warning("Could not fetch GitHub item %s#%s for ask evidence", repo, number)
-        cache[key] = now
+        misses[key] = time.monotonic()
         return None
 
     if item is None:
-        cache[key] = now
+        misses[key] = time.monotonic()
         return None
-    cache.pop(key, None)
+    misses.pop(key, None)
     return item
 
 
-async def _lane_for_ref(
-    ctx,
-    repo: str,
-    number: int,
-    kind_hint: str | None,
-    lanes_by_ext_id: dict[str, dict],
-    remote_budget: dict[str, int],
-    *,
-    allow_remote: bool = True,
-) -> dict | None:
-    ext_id = f"{repo.lower()}#{number}"
-    lane = lanes_by_ext_id.get(ext_id)
-    if lane is None and allow_remote and ctx.github_client is not None:
-        item = await _fetch_github_item(ctx, repo, number, kind_hint, remote_budget=remote_budget)
-        if item is not None:
-            async with ctx.pool.connection() as conn:
-                await github_ledger.lock_repository(conn, repo.lower())
-                lane = await github_ledger.sync_item(
-                    conn, repo, item, ctx.workspace.config.github.label_map
-                )
-            if lane is not None:
-                lanes_by_ext_id[ext_id] = lane
-    return lane
-
-
-async def _resolve_github_evidence(
-    ctx,
-    refs: list[tuple[str, int, str | None]],
+def _resolve_github_evidence(
+    refs: list[tuple[str, int]],
     dismissed: set[str],
     lanes_by_ext_id: dict[str, dict],
-    remote_budget: dict[str, int],
 ) -> dict | None:
-    for repo, number, kind_hint in refs:
+    for repo, number in refs:
         evidence_key = f"github:{repo.lower()}#{number}"
         if evidence_key in dismissed:
             continue
-        lane = await _lane_for_ref(ctx, repo, number, kind_hint, lanes_by_ext_id, remote_budget)
+        lane = lanes_by_ext_id.get(f"{repo.lower()}#{number}")
         evidence = github_evidence_from_lane(lane, repo, number)
         if evidence is not None:
             return evidence
     return None
 
 
-def _first_item_url(links: list | None) -> str | None:
-    from illo.tasks.pages.markdown import safe_url
-
-    for entry in links or []:
-        raw = entry.get("url") if isinstance(entry, dict) else entry
-        if isinstance(raw, str) and safe_url(raw):
-            return raw
-    return None
-
-
-async def _saved_visible_to_participants(conn, ref: str, ask: dict) -> dict | None:
-    """Require a saved item to be visible to the owner AND requester (when present)."""
-    owner_key = ask.get("owner_key")
+async def _saved_team_item_for_owner(conn, ref: str, owner_key: str | None) -> dict | None:
+    """Require a saved item to have team visibility and be readable by the ask owner."""
     if not owner_key:
         return None
-    owner_principal = f"person:{owner_key}"
-    owner_item = await items.get(conn, ref, principal=owner_principal)
-    if not owner_item:
+    item = await items.get(conn, ref, principal=f"person:{owner_key}")
+    if not item or item.get("visibility") != "team":
         return None
-    if ask.get("requester_person_id") is not None:
-        requester_key = ask.get("requester_key")
-        requester_principal = f"person:{requester_key}" if requester_key else "team"
-        if requester_principal != owner_principal:
-            if not await items.get(conn, ref, principal=requester_principal):
-                return None
-    return owner_item
+    return item
 
 
 async def _resolve_saved_evidence(conn, ask: dict, dismissed: set[str]) -> dict | None:
     owner_key = ask.get("owner_key")
-    target_ref = _normalize_saved_source_ref(ask.get("source_ref"), owner_key)
+    target_ref = _normalize_saved_source_ref(ask.get("source_ref"))
     if not target_ref or not owner_key:
         return None
     orig = await one(
@@ -380,17 +352,15 @@ async def _resolve_saved_evidence(conn, ask: dict, dismissed: set[str]) -> dict 
         key = candidate["source_ref"]
         if key in dismissed:
             continue
-        if not await _saved_visible_to_participants(conn, key, ask):
+        if not await _saved_team_item_for_owner(conn, key, owner_key):
             continue
         when = candidate.get("source_at") or candidate.get("created_at")
-        url = _first_item_url(candidate.get("links"))
         return {
             "key": key,
             "kind": "saved_item",
             "ref": key,
             "source_ref": target_ref,
             "title": candidate.get("title") or key,
-            **({"url": url} if url else {}),
             "created_at": when.isoformat() if isinstance(when, datetime) else None,
         }
     return None
@@ -399,7 +369,7 @@ async def _resolve_saved_evidence(conn, ask: dict, dismissed: set[str]) -> dict 
 async def _current_evidence_still_valid(
     ctx,
     ask: dict,
-    refs: list[tuple[str, int, str | None]],
+    refs: list[tuple[str, int]],
     dismissed: set[str],
     lanes_by_ext_id: dict[str, dict],
 ) -> bool:
@@ -411,7 +381,7 @@ async def _current_evidence_still_valid(
         return False
     kind = ev.get("kind")
     if kind in {"github_issue", "github_pr"}:
-        for repo, number, _ in refs:
+        for repo, number in refs:
             if f"github:{repo.lower()}#{number}" == key:
                 lane = lanes_by_ext_id.get(f"{repo.lower()}#{number}")
                 fresh = github_evidence_from_lane(lane, repo, number)
@@ -419,11 +389,11 @@ async def _current_evidence_still_valid(
         return False
     if kind == "saved_item":
         ref = ev.get("ref")
-        target_ref = _normalize_saved_source_ref(ask.get("source_ref"), ask.get("owner_key"))
+        target_ref = _normalize_saved_source_ref(ask.get("source_ref"))
         if not target_ref or not proof.saved_ref(ref):
             return False
         async with ctx.pool.connection() as conn:
-            return await _saved_visible_to_participants(conn, ref, ask) is not None
+            return await _saved_team_item_for_owner(conn, ref, ask.get("owner_key")) is not None
     return False
 
 
@@ -439,12 +409,83 @@ async def _batch_load_github_lanes(ctx, ext_ids: list[str]) -> dict[str, dict]:
     return {row["external_id"].lower(): row for row in rows}
 
 
+async def _prefetch_github_lanes(
+    ctx,
+    candidates: list[dict],
+    refs_by_ask: dict[int, list[tuple[str, int]]],
+    lanes_by_ext_id: dict[str, dict],
+    failed_extract: set[int],
+) -> None:
+    """Fetch missing or legacy GitHub lanes ordered by oldest last attempt (never-tried first)."""
+    if ctx.github_client is None:
+        return
+    misses = _miss_cache(ctx)
+    attempts = _attempt_cache(ctx)
+    now = time.monotonic()
+
+    to_fetch: dict[tuple[str, int], tuple[str, int, int]] = {}
+    order = 0
+    for ask in candidates:
+        ask_id = ask["id"]
+        if ask_id in failed_extract:
+            continue
+        refs = refs_by_ask.get(ask_id, [])
+        if not refs:
+            continue
+        try:
+            dismissed = set(ask.get("looks_done_dismissed") or [])
+            if ask.get("looks_done_at") is not None:
+                if await _current_evidence_still_valid(ctx, ask, refs, dismissed, lanes_by_ext_id):
+                    continue
+            active_refs = [
+                (repo, number)
+                for repo, number in refs
+                if f"github:{repo.lower()}#{number}" not in dismissed
+            ]
+            if any(
+                github_evidence_from_lane(lanes_by_ext_id.get(f"{repo.lower()}#{number}"), repo, number)
+                is not None
+                for repo, number in active_refs
+            ):
+                continue
+            for repo, number in active_refs:
+                ext_id = f"{repo.lower()}#{number}"
+                if not _lane_needs_github_refresh(lanes_by_ext_id.get(ext_id)):
+                    continue
+                key = (repo.lower(), number)
+                if key in to_fetch:
+                    continue
+                if (last_miss := misses.get(key)) is not None and now - last_miss < _MISS_TTL_SECONDS:
+                    continue
+                to_fetch[key] = (repo, number, order)
+                order += 1
+        except Exception:
+            log.error("Could not prepare GitHub fetch candidates for ask %s", ask_id)
+
+    ordered = sorted(
+        to_fetch.items(),
+        key=lambda kv: (attempts.get(kv[0], -1.0), kv[1][2]),
+    )
+    for _, (repo, number, _) in ordered[:_MAX_REMOTE_FETCHES_PER_PASS]:
+        try:
+            item = await _fetch_github_item(ctx, repo, number)
+            if item is not None:
+                async with ctx.pool.connection() as conn:
+                    await github_ledger.lock_repository(conn, repo.lower())
+                    lane = await github_ledger.sync_item(
+                        conn, repo, item, ctx.workspace.config.github.label_map
+                    )
+                if lane is not None:
+                    lanes_by_ext_id[f"{repo.lower()}#{number}"] = lane
+        except Exception:
+            log.warning("Could not sync GitHub item %s#%s for ask evidence", repo, number)
+
+
 async def _check_one_ask(
     ctx,
     ask: dict,
-    refs: list[tuple[str, int, str | None]],
+    refs: list[tuple[str, int]],
     lanes_by_ext_id: dict[str, dict],
-    remote_budget: dict[str, int],
 ) -> int:
     dismissed = set(ask.get("looks_done_dismissed") or [])
     if ask.get("looks_done_at") is not None:
@@ -455,9 +496,7 @@ async def _check_one_ask(
             if isinstance(ask.get("looks_done_evidence"), dict)
             else None
         )
-        replacement = await _resolve_github_evidence(
-            ctx, refs, dismissed, lanes_by_ext_id, remote_budget
-        )
+        replacement = _resolve_github_evidence(refs, dismissed, lanes_by_ext_id)
         if replacement is None:
             async with ctx.pool.connection() as conn:
                 replacement = await _resolve_saved_evidence(conn, ask, dismissed)
@@ -474,7 +513,7 @@ async def _check_one_ask(
             await asks.clear_looks_done(conn, ask["id"], expected_key=current_key)
         return 0
 
-    evidence = await _resolve_github_evidence(ctx, refs, dismissed, lanes_by_ext_id, remote_budget)
+    evidence = _resolve_github_evidence(refs, dismissed, lanes_by_ext_id)
     if evidence is None:
         async with ctx.pool.connection() as conn:
             evidence = await _resolve_saved_evidence(conn, ask, dismissed)
@@ -498,28 +537,28 @@ async def check_done_evidence(ctx) -> int:
     if not candidates:
         return 0
 
-    refs_by_ask: dict[int, list[tuple[str, int, str | None]]] = {}
+    refs_by_ask: dict[int, list[tuple[str, int]]] = {}
     all_ext_ids: set[str] = set()
     failed_extract: set[int] = set()
     for ask in candidates:
         try:
             refs = extract_github_refs(ask, configured_repos)
             refs_by_ask[ask["id"]] = refs
-            for repo, number, _ in refs:
+            for repo, number in refs:
                 all_ext_ids.add(f"{repo.lower()}#{number}")
         except Exception:
             failed_extract.add(ask["id"])
             log.error("Could not check completion evidence for ask %s", ask.get("id"))
 
     lanes_by_ext_id = await _batch_load_github_lanes(ctx, sorted(all_ext_ids))
-    remote_budget = {"remaining": _MAX_REMOTE_FETCHES_PER_PASS}
+    await _prefetch_github_lanes(ctx, candidates, refs_by_ask, lanes_by_ext_id, failed_extract)
     marked = 0
     for ask in candidates:
         if ask["id"] in failed_extract:
             continue
         try:
             marked += await _check_one_ask(
-                ctx, ask, refs_by_ask.get(ask["id"], []), lanes_by_ext_id, remote_budget
+                ctx, ask, refs_by_ask.get(ask["id"], []), lanes_by_ext_id
             )
         except Exception:
             log.error("Could not check completion evidence for ask %s", ask.get("id"))
@@ -530,9 +569,14 @@ def done_answer_text(ask: dict) -> str:
     """Build the person's answer text when confirming an ask as done."""
     ev = ask.get("looks_done_evidence")
     if isinstance(ev, dict):
+        if ev.get("kind") == "saved_item":
+            ref = ev.get("ref") or ""
+            title = (ev.get("title") or "").strip()
+            if ref and title and title != ref:
+                return f"Done — evidence: {ref} — {title}"
+            if ref:
+                return f"Done — evidence: {ref}"
         if ev.get("url"):
-            if ev.get("kind") == "saved_item" and ev.get("ref"):
-                return f"Done — evidence: {ev['ref']} ({ev['url']})"
             return f"Done — evidence: {ev['url']}"
         if ev.get("ref"):
             return f"Done — evidence: {ev['ref']}"
@@ -562,6 +606,12 @@ def evidence_short(ev: dict | None) -> str:
     """Short plain-text summary for ask lists."""
     if not isinstance(ev, dict):
         return ""
+    if ev.get("kind") == "saved_item":
+        ref = str(ev.get("ref") or "")
+        title = str(ev.get("title") or "").strip()
+        if ref and title and title != ref:
+            return f"{ref} — {title}"
+        return ref
     if ev.get("url"):
         return str(ev["url"])
     if ev.get("ref"):
