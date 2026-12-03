@@ -17,6 +17,10 @@ from illo.ledger import github as github_ledger
 log = logging.getLogger(__name__)
 
 _URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+_SCHEMELESS_URL_RE = re.compile(
+    r"(?:(?<![\w/])//[^\s/]\S*|(?<![\w/.-])www\.\S+)",
+    re.IGNORECASE,
+)
 _GITHUB_PATH_RE = re.compile(
     r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9]\d*)(?:/.*)?"
 )
@@ -25,7 +29,7 @@ _FULL_REF_RE = re.compile(
     r"(?<![\w/.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)[#:]([1-9]\d*)(?!\w)"
 )
 _SHORT_REF_RE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+)#([1-9]\d*)(?!\w)")
-_SAVED_SOURCE_REF_RE = re.compile(r"saved:([1-9][0-9]*)(?::[a-z][a-z0-9_-]*)?")
+_SAVED_SOURCE_REF_RE = re.compile(r"saved:([1-9][0-9]*)(?::.*)?", re.DOTALL)
 _RESERVED_PREFIXES = frozenset({"saved", "ask", "board", "lane", "task"})
 _MAX_REF_NUMBER = 1_000_000_000
 _MISS_TTL_SECONDS = 300.0
@@ -106,7 +110,7 @@ def extract_github_refs(ask: dict, configured_repos: list[str]) -> list[tuple[st
             if repo and num is not None:
                 record(repo, num)
         masked_parts.append(text[last_end:])
-        non_url_text = "".join(masked_parts)
+        non_url_text = _SCHEMELESS_URL_RE.sub(" ", "".join(masked_parts))
 
         for match in _FULL_REF_RE.finditer(non_url_text):
             repo = by_full.get(match.group(1).lower())
@@ -169,7 +173,7 @@ def _lane_needs_github_refresh(lane: dict | None) -> bool:
 
 def github_evidence_from_lane(lane: dict | None, repo: str, number: int) -> dict | None:
     """Build looks-done evidence only when the synced GitHub lane is genuinely completed or merged."""
-    if not lane or lane.get("closed_at") is None:
+    if not lane or lane.get("state") != "done" or lane.get("closed_at") is None:
         return None
     gh_link = _github_link_entry(lane)
     if not gh_link:
@@ -203,6 +207,12 @@ def github_evidence_from_lane(lane: dict | None, repo: str, number: int) -> dict
     }
 
 
+def _same_closed_at(stored, fresh) -> bool:
+    stored_dt = parse_timestamp(stored)
+    fresh_dt = parse_timestamp(fresh)
+    return stored_dt is not None and fresh_dt is not None and stored_dt == fresh_dt
+
+
 def mark_token(ask: dict) -> str | None:
     """Bind Done/Still-open clicks to both the evidence key and the mark version."""
     looks_done_at = ask.get("looks_done_at")
@@ -218,6 +228,18 @@ def mark_token(ask: dict) -> str | None:
         else str(looks_done_at)
     )
     return f"{key}@{stamp}"
+
+
+async def _resolve_owner_key(conn, ask: dict, owner_key: str | None = None) -> str | None:
+    if owner_key:
+        return owner_key
+    if ask.get("owner_key"):
+        return ask["owner_key"]
+    owner_id = ask.get("owner_person_id")
+    if owner_id is None:
+        return None
+    row = await one(conn, "SELECT key FROM people WHERE id=%s AND active", (owner_id,))
+    return row["key"] if row else None
 
 
 async def github_evidence_still_qualifies(conn, ask: dict) -> bool:
@@ -242,7 +264,30 @@ async def github_evidence_still_qualifies(conn, ask: dict) -> bool:
         (ext_id.lower(),),
     )
     fresh = github_evidence_from_lane(lane, repo, num)
-    return fresh is not None and fresh["kind"] == kind
+    return (
+        fresh is not None
+        and fresh["kind"] == kind
+        and _same_closed_at(ev.get("closed_at"), fresh.get("closed_at"))
+    )
+
+
+async def evidence_still_qualifies(
+    conn, ask: dict, *, owner_key: str | None = None
+) -> bool:
+    """Under the ask lock, re-validate both GitHub and saved-item looks-done evidence."""
+    ev = ask.get("looks_done_evidence")
+    if not ask.get("looks_done_at") or not isinstance(ev, dict):
+        return False
+    kind = ev.get("kind")
+    if kind in {"github_issue", "github_pr"}:
+        return await github_evidence_still_qualifies(conn, ask)
+    if kind == "saved_item":
+        ref = ev.get("ref")
+        if not proof.saved_ref(ref):
+            return False
+        resolved_owner = await _resolve_owner_key(conn, ask, owner_key)
+        return await _saved_team_item_for_owner(conn, ref, resolved_owner) is not None
+    return False
 
 
 def _miss_cache(ctx) -> dict[tuple[str, int], float]:
@@ -316,8 +361,11 @@ def _resolve_github_evidence(
 
 
 async def _saved_team_item_for_owner(conn, ref: str, owner_key: str | None) -> dict | None:
-    """Require a saved item to have team visibility and be readable by the ask owner."""
+    """Require a saved item to have team visibility and be readable by the active ask owner."""
     if not owner_key:
+        return None
+    owner = await one(conn, "SELECT id FROM people WHERE key=%s AND active", (owner_key,))
+    if not owner:
         return None
     item = await items.get(conn, ref, principal=f"person:{owner_key}")
     if not item or item.get("visibility") != "team":
@@ -385,7 +433,11 @@ async def _current_evidence_still_valid(
             if f"github:{repo.lower()}#{number}" == key:
                 lane = lanes_by_ext_id.get(f"{repo.lower()}#{number}")
                 fresh = github_evidence_from_lane(lane, repo, number)
-                return fresh is not None and fresh["kind"] == kind
+                return (
+                    fresh is not None
+                    and fresh["kind"] == kind
+                    and _same_closed_at(ev.get("closed_at"), fresh.get("closed_at"))
+                )
         return False
     if kind == "saved_item":
         ref = ev.get("ref")
@@ -472,7 +524,7 @@ async def _prefetch_github_lanes(
             if item is not None:
                 async with ctx.pool.connection() as conn:
                     await github_ledger.lock_repository(conn, repo.lower())
-                    lane = await github_ledger.sync_item(
+                    lane = await github_ledger.backfill_or_sync_item(
                         conn, repo, item, ctx.workspace.config.github.label_map
                     )
                 if lane is not None:
@@ -535,6 +587,7 @@ async def check_done_evidence(ctx) -> int:
     async with ctx.pool.connection() as conn:
         candidates = await workflow.open_no_lane_asks(conn)
     if not candidates:
+        ctx._evidence_pass_completed = True
         return 0
 
     refs_by_ask: dict[int, list[tuple[str, int]]] = {}
@@ -562,6 +615,7 @@ async def check_done_evidence(ctx) -> int:
             )
         except Exception:
             log.error("Could not check completion evidence for ask %s", ask.get("id"))
+    ctx._evidence_pass_completed = True
     return marked
 
 

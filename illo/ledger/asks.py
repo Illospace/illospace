@@ -255,7 +255,11 @@ async def mark_looks_done(
         return await one(
             conn,
             """UPDATE asks
-            SET looks_done_at=clock_timestamp(), looks_done_evidence=%s
+            SET looks_done_at=GREATEST(
+                  clock_timestamp(),
+                  COALESCE(looks_done_at + interval '1 microsecond', clock_timestamp())
+                ),
+                looks_done_evidence=%s
             WHERE id=%s AND state='open' AND lane_id IS NULL
               AND (
                 looks_done_at IS NULL
@@ -269,7 +273,11 @@ async def mark_looks_done(
     return await one(
         conn,
         """UPDATE asks
-        SET looks_done_at=clock_timestamp(), looks_done_evidence=%s
+        SET looks_done_at=GREATEST(
+              clock_timestamp(),
+              COALESCE(looks_done_at + interval '1 microsecond', clock_timestamp())
+            ),
+            looks_done_evidence=%s
         WHERE id=%s AND state='open' AND lane_id IS NULL
           AND owner_person_id IS NOT DISTINCT FROM %s
           AND (

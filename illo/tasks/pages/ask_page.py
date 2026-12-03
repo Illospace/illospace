@@ -316,7 +316,7 @@ async def route(ctx, request, ask_id, *, file_position=None):
             ):
                 stale_response = html(await page(ctx, conn, row, person, token,
                                                  message='The request changed after you opened the page. Read it again.'))
-            elif not await evidence.github_evidence_still_qualifies(conn, row):
+            elif not await evidence.evidence_still_qualifies(conn, row, owner_key=person['key']):
                 current_key = row['looks_done_evidence']['key']
                 row = await asks_ledger.clear_looks_done(conn, ask_id, expected_key=current_key) or row
                 refresh_force = True

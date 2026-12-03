@@ -14,9 +14,10 @@ AGE_REMINDER = "This ask has been open for 7 days. Is it done, still open, or no
 async def remind(ctx):
     if not ctx.slack_client:
         return
+    evidence_ready = bool(getattr(ctx, "_evidence_pass_completed", False))
     async with ctx.pool.connection() as conn:
         ids = await ledger.due_asks(conn)
-        stale_ids = await ledger.stale_no_lane_asks(conn)
+        stale_ids = await ledger.stale_no_lane_asks(conn) if evidence_ready else []
     for row in ids:
         async with ctx.pool.connection() as conn:
             ask = await ledger.lock_ask(conn, row["id"])

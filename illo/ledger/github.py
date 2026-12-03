@@ -14,6 +14,80 @@ async def lock_repository(conn: Connection, repo: str) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"github:{repo}",))
 
 
+def completion_fields(item: dict) -> dict:
+    """Compute canonical GitHub completion metadata stored inside the github link entry."""
+    pr_info = item.get("pull_request")
+    is_pr = pr_info is not None or "merged" in item or "merged_at" in item
+    is_closed = item.get("state") == "closed"
+    closed_reason = item.get("state_reason") if is_closed and not is_pr else None
+    merged = bool(
+        is_pr
+        and is_closed
+        and (
+            item.get("merged")
+            or item.get("merged_at")
+            or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
+        )
+    )
+    return {
+        "item_type": "pull" if is_pr else "issue",
+        "closed_reason": closed_reason,
+        "merged": merged,
+    }
+
+
+async def backfill_or_sync_item(
+    conn: Connection, repo: str, item: dict, label_map: dict[str, str]
+) -> dict:
+    """Create a missing GitHub lane, or backfill only completion fields on a legacy lane.
+
+    Caller must hold `lock_repository(conn, repo.lower())`. Never overwrites an existing
+    lane's state, closed_at, title, summary, or other links.
+    """
+    ext_lower = f"{repo.lower()}#{item['number']}"
+    existing = await one(
+        conn,
+        "SELECT * FROM lanes WHERE source='github' AND lower(external_id)=%s FOR UPDATE",
+        (ext_lower,),
+    )
+    if existing is None:
+        return await sync_item(conn, repo, item, label_map)
+
+    existing_links = list(existing.get("links") or [])
+    gh_index = next(
+        (
+            idx
+            for idx, entry in enumerate(existing_links)
+            if isinstance(entry, dict) and entry.get("kind") == "github"
+        ),
+        None,
+    )
+    if gh_index is not None and existing_links[gh_index].get("item_type"):
+        return existing
+
+    completion = completion_fields(item)
+    if gh_index is not None:
+        updated_links = list(existing_links)
+        updated_links[gh_index] = {**existing_links[gh_index], **completion}
+    else:
+        default_kind = "pull" if completion["item_type"] == "pull" else "issues"
+        updated_links = [
+            *existing_links,
+            {
+                "url": item.get(
+                    "html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"
+                ),
+                "kind": "github",
+                **completion,
+            },
+        ]
+    await conn.execute(
+        "UPDATE lanes SET links=%s WHERE id=%s",
+        (Jsonb(updated_links), existing["id"]),
+    )
+    return await one(conn, "SELECT * FROM lanes WHERE id=%s", (existing["id"],))
+
+
 async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str, str]) -> dict:
     external_id = f"{repo}#{item['number']}"
     old = await one(
@@ -37,27 +111,14 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
     if last_line:
         summary += "\n" + last_line
     author_login = (item.get("user") or {}).get("login") if isinstance(item.get("user"), dict) else None
-    pr_info = item.get("pull_request")
-    is_pr = pr_info is not None or "merged" in item or "merged_at" in item
-    is_closed = item.get("state") == "closed"
-    closed_reason = item.get("state_reason") if is_closed and not is_pr else None
-    merged = bool(
-        is_pr
-        and is_closed
-        and (
-            item.get("merged")
-            or item.get("merged_at")
-            or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
-        )
-    )
+    completion = completion_fields(item)
+    is_pr = completion["item_type"] == "pull"
     default_kind = "pull" if is_pr else "issues"
     links = [
         {
             "url": item.get("html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"),
             "kind": "github",
-            "item_type": "pull" if is_pr else "issue",
-            "closed_reason": closed_reason,
-            "merged": merged,
+            **completion,
             **({"author_login": author_login} if author_login else {}),
         }
     ]

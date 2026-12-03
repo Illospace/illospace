@@ -85,7 +85,7 @@ async def handle(ctx, person, action):
             clicked_token = action.get("value") or ""
             if not current_token or not clicked_token or clicked_token != current_token:
                 stale_evidence = True
-            elif not await evidence.github_evidence_still_qualifies(conn, ask):
+            elif not await evidence.evidence_still_qualifies(conn, ask, owner_key=person["key"]):
                 current_key = ask["looks_done_evidence"]["key"]
                 await asks.clear_looks_done(conn, ask_id, expected_key=current_key)
                 stale_evidence = True
@@ -114,6 +114,14 @@ async def handle(ctx, person, action):
                     conn, ask_id, person_id=person["id"], expected_key=current_key
                 )
         elif operation == "age_done":
+            done_text = "Done"
+            if ask.get("looks_done_at") is not None:
+                if await evidence.evidence_still_qualifies(conn, ask, owner_key=person["key"]):
+                    done_text = evidence.done_answer_text(ask)
+                else:
+                    ev = ask.get("looks_done_evidence")
+                    current_key = ev.get("key") if isinstance(ev, dict) else None
+                    await asks.clear_looks_done(conn, ask_id, expected_key=current_key)
             try:
                 async with conn.transaction():
                     answered = await answer(
@@ -121,7 +129,7 @@ async def handle(ctx, person, action):
                         ask_id,
                         person["id"],
                         option=None,
-                        text="Done",
+                        text=done_text,
                         workspace=ctx.workspace,
                     )
             except board.BoardError as exc:
