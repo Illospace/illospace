@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 
 _URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _SCHEMELESS_URL_RE = re.compile(
-    r"(?:(?<![\w/])//[^\s/]\S*|(?<![\w/.-])www\.\S+)",
+    r"(?:(?<![\w/:])//[^\s/]\S*|(?<![\w/.:-])www\.\S+)",
     re.IGNORECASE,
 )
 _GITHUB_PATH_RE = re.compile(
@@ -89,6 +89,8 @@ def extract_github_refs(ask: dict, configured_repos: list[str]) -> list[tuple[st
             found[key] = (repo, number)
 
     def scan_text(text: str) -> None:
+        # Mask scheme-less URLs first, so a URL nested in their query string is ignored too.
+        text = _SCHEMELESS_URL_RE.sub(" ", text)
         masked_parts: list[str] = []
         last_end = 0
         for match in _URL_SPAN_RE.finditer(text):
@@ -110,7 +112,7 @@ def extract_github_refs(ask: dict, configured_repos: list[str]) -> list[tuple[st
             if repo and num is not None:
                 record(repo, num)
         masked_parts.append(text[last_end:])
-        non_url_text = _SCHEMELESS_URL_RE.sub(" ", "".join(masked_parts))
+        non_url_text = "".join(masked_parts)
 
         for match in _FULL_REF_RE.finditer(non_url_text):
             repo = by_full.get(match.group(1).lower())
@@ -164,9 +166,14 @@ def _github_link_entry(lane: dict) -> dict | None:
 
 
 def _lane_needs_github_refresh(lane: dict | None) -> bool:
-    """Return True when a lane is missing or lacks item_type from an older sync."""
+    """Return True for a missing lane, or a closed legacy lane that lacks the completion fields.
+
+    An open legacy lane cannot give evidence. The poller writes the fields when it syncs a close.
+    """
     if lane is None:
         return True
+    if lane.get("state") != "done" or lane.get("closed_at") is None:
+        return False
     gh_link = _github_link_entry(lane)
     return gh_link is None or not gh_link.get("item_type")
 
@@ -260,7 +267,8 @@ async def github_evidence_still_qualifies(conn, ask: dict) -> bool:
         return False
     lane = await one(
         conn,
-        "SELECT * FROM lanes WHERE source='github' AND lower(external_id)=%s",
+        # FOR SHARE waits for an uncommitted poller update and holds the lane until the answer commits.
+        "SELECT * FROM lanes WHERE source='github' AND lower(external_id)=%s FOR SHARE",
         (ext_id.lower(),),
     )
     fresh = github_evidence_from_lane(lane, repo, num)
@@ -529,6 +537,9 @@ async def _prefetch_github_lanes(
                     )
                 if lane is not None:
                     lanes_by_ext_id[f"{repo.lower()}#{number}"] = lane
+                    if _lane_needs_github_refresh(lane):
+                        # The snapshot disagreed with the lane. Wait for the poller.
+                        misses[(repo.lower(), number)] = time.monotonic()
         except Exception:
             log.warning("Could not sync GitHub item %s#%s for ask evidence", repo, number)
 

@@ -1549,6 +1549,15 @@ async def test_r2_legacy_lane_missing_item_type_triggers_fetch_and_resync(ctx, a
             links=[{"url": "https://github.com/acme/widget/issues/251", "kind": "github"}],
             repo="acme/widget",
         )
+        # An older sync stored closed_at with the state, as sync_item always did.
+        await conn.execute(
+            "UPDATE lanes SET closed_at=%s WHERE source='github' AND external_id=%s",
+            (datetime(2026, 11, 10, 14, 0, tzinfo=UTC), "acme/widget#250"),
+        )
+        await conn.execute(
+            "UPDATE lanes SET closed_at=%s WHERE source='github' AND external_id=%s",
+            (datetime(2026, 11, 10, 14, 5, tzinfo=UTC), "acme/widget#251"),
+        )
 
     ctx.github_client.issues.extend(
         [
@@ -1988,7 +1997,7 @@ async def test_t1_evidence_prefetch_never_overwrites_existing_github_lane(
     assert row_511["closed_at"] is None
     assert (await read_ask(ctx, ask_511["ask_id"]))["looks_done_at"] is None
 
-    # #512 kept 'review' state, title, summary, author_login, and closes link; got only completion fields.
+    # #512 is an open legacy lane: it cannot give evidence, so it is not fetched or changed.
     assert row_512["state"] == "review"
     assert row_512["closed_at"] is None
     assert row_512["title"] == "Legacy Acme PR 512"
@@ -1996,9 +2005,7 @@ async def test_t1_evidence_prefetch_never_overwrites_existing_github_lane(
     assert len(row_512["links"]) == 2
     assert row_512["links"][0]["kind"] == "github"
     assert row_512["links"][0]["author_login"] == "ada"
-    assert row_512["links"][0]["item_type"] == "pull"
-    assert row_512["links"][0]["merged"] is False
-    assert row_512["links"][0]["closed_reason"] is None
+    assert "item_type" not in row_512["links"][0]
     assert row_512["links"][1]["kind"] == "closes"
     assert (await read_ask(ctx, ask_512["ask_id"]))["looks_done_at"] is None
 
@@ -2390,3 +2397,82 @@ async def test_t5_schemeless_urls_masked_before_shorthand_regex():
         },
         ["acme/widget"],
     ) == [("acme/widget", 14), ("acme/widget", 15)]
+
+
+def test_schemeless_url_with_nested_github_url_gives_no_reference():
+    """A GitHub URL inside the query of a scheme-less URL is not a reference."""
+    for text in (
+        "//example.invalid/?next=https://github.com/acme/widget/issues/12",
+        "www.example.invalid/?next=https://github.com/acme/widget/issues/12",
+    ):
+        assert (
+            evidence.extract_github_refs({"source_ref": "nested", "proof": {"text": text}}, ["acme/widget"])
+            == []
+        )
+    assert evidence.extract_github_refs(
+        {"source_ref": "https://github.com/acme/widget/issues/16"}, ["acme/widget"]
+    ) == [("acme/widget", 16)]
+
+
+async def test_backfill_skips_when_fetched_item_disagrees_with_lane(ctx):
+    """A legacy lane is not backfilled from a snapshot with another state or close time."""
+    async with ctx.pool.connection() as conn:
+        await lanes.upsert(
+            conn,
+            source="github",
+            external_id="acme/widget#260",
+            title="Legacy issue closed twice",
+            state="done",
+            links=[{"url": "https://github.com/acme/widget/issues/260", "kind": "github"}],
+            repo="acme/widget",
+        )
+        await conn.execute(
+            "UPDATE lanes SET closed_at=%s WHERE source='github' AND external_id=%s",
+            (datetime(2026, 11, 1, 9, 0, tzinfo=UTC), "acme/widget#260"),
+        )
+        item = {
+            "number": 260,
+            "title": "Legacy issue closed twice",
+            "state": "closed",
+            "state_reason": "completed",
+            "closed_at": "2026-12-02T09:00:00Z",
+            "labels": [],
+            "assignees": [],
+        }
+        await github_ledger.lock_repository(conn, "acme/widget")
+        lane = await github_ledger.backfill_or_sync_item(conn, "acme/widget", item, {})
+        assert "item_type" not in lane["links"][0]
+        assert evidence.github_evidence_from_lane(lane, "acme/widget", 260) is None
+
+        lane = await github_ledger.backfill_or_sync_item(
+            conn, "acme/widget", {**item, "closed_at": "2026-11-01T09:00:00Z"}, {}
+        )
+        assert lane["links"][0]["item_type"] == "issue"
+        assert evidence.github_evidence_from_lane(lane, "acme/widget", 260) is not None
+
+
+async def test_closed_ask_hides_its_old_mark_in_ask_list(ctx, app, http):
+    """ask_list shows a looks-done mark only while the ask is open."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    created = await agent.call("ask_create", {**ASK_BASE, "source_ref": "closed-ask-mark"})
+    async with ctx.pool.connection() as conn:
+        row = await read_ask(ctx, created["ask_id"])
+        evidence_row = {
+            "key": "github:acme/widget#270",
+            "kind": "github_issue",
+            "ref": "acme/widget#270",
+            "url": "https://github.com/acme/widget/issues/270",
+            "title": "Acme rollout",
+            "closed_at": "2026-12-01T09:00:00+00:00",
+            "reason": "completed",
+        }
+        assert await asks.mark_looks_done(
+            conn, row["id"], evidence_row, owner_person_id=row["owner_person_id"]
+        )
+    listed = await agent.call("ask_list", {"ask_id": created["ask_id"]})
+    assert listed["asks"][0]["looks_done"] is True
+    await agent.call("ask_cancel", {"ask_id": created["ask_id"]})
+    listed = await agent.call("ask_list", {"ask_id": created["ask_id"], "state": "all"})
+    assert listed["asks"][0]["state"] == "cancelled"
+    assert listed["asks"][0]["looks_done"] is False
+    assert listed["asks"][0]["looks_done_evidence"] is None

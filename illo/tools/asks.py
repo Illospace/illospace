@@ -102,7 +102,7 @@ async def asks_get(ctx, args):
         "Recommended: " + str(row["recommended_option"] or "none"),
         "Proof: " + body(json_text(row["proof"])),
     ]
-    if row.get("looks_done_at") and row.get("looks_done_evidence"):
+    if row["state"] == "open" and row.get("looks_done_at") and row.get("looks_done_evidence"):
         text.append("Looks done: " + json_text(row["looks_done_evidence"]))
     if row.get("closed_by_agent") and row.get("close_evidence_url"):
         text.append(f"Closed by {row['closed_by_agent']}, evidence: {row['close_evidence_url']}")

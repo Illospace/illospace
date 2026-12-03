@@ -36,6 +36,17 @@ def completion_fields(item: dict) -> dict:
     }
 
 
+def _snapshot_matches_lane(lane: dict, item: dict, label_map: dict[str, str]) -> bool:
+    """Backfill only when the fetched item has the same state and close time as the lane."""
+    if item_state(item, label_map) != lane.get("state"):
+        return False
+    raw = item.get("closed_at") or item.get("merged_at")
+    if not raw and isinstance(item.get("pull_request"), dict):
+        raw = item["pull_request"].get("merged_at")
+    fetched = datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else None
+    return fetched == lane.get("closed_at")
+
+
 async def backfill_or_sync_item(
     conn: Connection, repo: str, item: dict, label_map: dict[str, str]
 ) -> dict:
@@ -63,6 +74,10 @@ async def backfill_or_sync_item(
         None,
     )
     if gh_index is not None and existing_links[gh_index].get("item_type"):
+        return existing
+    if not _snapshot_matches_lane(existing, item, label_map):
+        # The lane and the fetched item disagree (a newer or older change). The poller owns
+        # the lane, so leave it unchanged until it syncs the item.
         return existing
 
     completion = completion_fields(item)

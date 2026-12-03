@@ -160,6 +160,7 @@ async def created_result(ctx, row):
 def _ask_summary(ctx, row: dict) -> dict:
     option = next((o for o in row["options"] if o["id"] == row["answer_option"]), None)
     page_url = pages.base_url(ctx.app) + f"/web/a/{row['id']}" if pages.enabled(ctx.app) else None
+    looks_done = row["state"] == "open" and row.get("looks_done_at")
     return {
         "ask_id": row["id"],
         "state": row["state"],
@@ -174,9 +175,10 @@ def _ask_summary(ctx, row: dict) -> dict:
         "page_url": page_url,
         "delivered_to_slack": bool(row["card_sent_at"] or row["slack_ts"]),
         "card_sent_at": row["card_sent_at"],
-        "looks_done": bool(row.get("looks_done_at")),
-        "looks_done_at": row.get("looks_done_at"),
-        "looks_done_evidence": row.get("looks_done_evidence"),
+        # A mark is a hint for an open ask only. A closed ask keeps its answer text instead.
+        "looks_done": bool(looks_done),
+        "looks_done_at": row.get("looks_done_at") if looks_done else None,
+        "looks_done_evidence": row.get("looks_done_evidence") if looks_done else None,
         "closed_by_agent": row.get("closed_by_agent"),
         "close_evidence_url": row.get("close_evidence_url"),
         "answer_option": option,
