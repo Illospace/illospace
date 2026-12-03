@@ -129,7 +129,7 @@ TOOLS = {
             schemas.AskList,
             asks.list_asks,
             "read",
-            "List visible asks and their current status, Slack delivery state, and answers without modifying delivery state. Filter by `state` (`open` by default, `answered`, or `all`), `owner` (person key, email, GitHub login, or Slack id), or `ask_id`. Use this to track open or answered asks even after `ask_pull`'s 30-minute delivery window.",
+            "List visible asks and their current status, Slack delivery state, looks-done evidence, close evidence, and answers without modifying delivery state. Filter by `state` (`open` by default, `answered`, `cancelled`, `expired`, or `all`), `owner` (person key, email, GitHub login, or Slack id), or `ask_id`. Use this to track open or answered asks even after `ask_pull`'s 30-minute delivery window.",
         ),
         agent_tool(
             "ask_pull",
@@ -150,7 +150,7 @@ TOOLS = {
             schemas.AskCancel,
             asks.cancel,
             "write_internal",
-            "Cancel an open ask of this token by `ask_id` or `source_ref`, when the question no longer matters.",
+            "Cancel an open ask of this token by `ask_id` or `source_ref`, when the question no longer matters. Pass `evidence_url` (an http or https URL) when closing with visible proof that the work is done: the card and ask page show who closed it with the evidence link, and the owner gets one notice.",
         ),
         agent_tool(
             "ask_answer",
@@ -277,7 +277,7 @@ async def dispatch(ctx: ClientContext, body) -> tuple[Response, str, dict, str, 
             validated = tool.arguments.model_validate(args)
             # Reports are snapshots: omitted fields must not reset a stored lane.
             clean = validated.model_dump(exclude_unset=name == "lane_report")
-            if name in {"board_post", "ask_answer", "ask_reassign"}:
+            if name in {"board_post", "ask_answer", "ask_reassign", "ask_cancel"}:
                 value = await tool.handler(ctx, clean)
             else:
                 async with ctx.conn.transaction():

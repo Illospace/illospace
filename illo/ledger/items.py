@@ -94,3 +94,57 @@ async def search(
     """,
         (query, query, principal, kinds, kinds, max(1, min(limit, 50))),
     )
+
+
+async def referencing_saved(
+    conn: Connection,
+    target_ref: str,
+    *,
+    principal: str,
+    after_at=None,
+    after_id: int | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    """Find newer saved items visible to `principal` that name `target_ref` as a source."""
+    import re
+
+    pattern = rf"(^|[^A-Za-z0-9_:])({re.escape(target_ref)})($|[^0-9])"
+    return await all_rows(
+        conn,
+        """
+        SELECT i.id,i.created_at,i.kind,i.source_ref,i.title,i.body,i.summary,
+               i.owner_person_id,i.visibility,i.links,i.meta,i.source_at
+        FROM items i
+        WHERE i.kind='saved'
+          AND i.source_ref <> %s
+          AND (i.visibility='team' OR i.owner_person_id=
+            (SELECT id FROM people WHERE 'person:' || key=%s AND active))
+          AND (
+            %s::timestamptz IS NULL
+            OR COALESCE(i.source_at, i.created_at) > %s
+            OR (
+              %s::bigint IS NOT NULL
+              AND COALESCE(i.source_at, i.created_at) = %s
+              AND i.id > %s
+            )
+          )
+          AND (i.title ~* %s OR i.body ~* %s OR i.meta::text ~* %s OR i.links::text ~* %s)
+        ORDER BY COALESCE(i.source_at, i.created_at) DESC, i.id DESC
+        LIMIT %s
+        """,
+        (
+            target_ref,
+            principal,
+            after_at,
+            after_at,
+            after_id,
+            after_at,
+            after_id,
+            pattern,
+            pattern,
+            pattern,
+            pattern,
+            max(1, min(limit, 50)),
+        ),
+    )
+

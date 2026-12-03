@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from html import escape as e
 from urllib.parse import urlencode
 
-from illo.asks import cards, proof, service
+from illo.asks import cards, evidence, proof, service
 from illo.channels.slack.tasks import _visible
 from illo.db import one
 from illo.ledger import ask_workflow as ledger
-from illo.ledger import audit
+from illo.ledger import asks as asks_ledger
+from illo.ledger import audit, items
 from illo.ledger import board as board_ledger
 from illo.tasks.pages import markdown, outside, render, signin
 from illo.tasks.pages.files import file_response
@@ -21,6 +22,7 @@ from illo.tasks.pages.links import safe_link
 def seen(row):
     fields = {key: row[key] for key in ('id', 'state', 'question', 'options', 'answered_at')}
     fields['answered_at'] = str(fields['answered_at'])
+    fields['looks_done_at'] = str(row.get('looks_done_at'))
     return hashlib.sha256(proof.compact(fields).encode()).hexdigest()
 
 
@@ -32,6 +34,16 @@ def form(ask_id, csrf, stamp, *, option=None, label='', primary=False, board=Fal
             + (f'<input type="hidden" name="back" value="{e(back)}">' if back else '')
             + (f'<input type="hidden" name="option" value="{e(option)}">' if option is not None else
                '<textarea name="text" required maxlength="4000" placeholder="Your answer"></textarea>')
+            + f'<button class="{"btn go" if primary else "btn"}">{e(label)}</button></form>')
+
+
+def action_form(ask_id, csrf, stamp, *, action, label, primary=False, board=False, back=''):
+    return (f'<form method="post" action="/web/a/{ask_id}/answer">'
+            f'<input type="hidden" name="csrf" value="{e(csrf)}">'
+            f'<input type="hidden" name="seen" value="{e(stamp)}">'
+            + ('<input type="hidden" name="from" value="board">' if board else '')
+            + (f'<input type="hidden" name="back" value="{e(back)}">' if back else '')
+            + f'<input type="hidden" name="action" value="{e(action)}">'
             + f'<button class="{"btn go" if primary else "btn"}">{e(label)}</button></form>')
 
 
@@ -96,6 +108,8 @@ def request_intro(row, data, person, *, board=False):
         wait = 'you' if mine else owner.get('name', 'Unknown')
         body += '<li class="wait">' + e(f'Waits for {wait} · {since}') + '</li>'
     body += '<li>' + ('Open' if row['state'] == 'open' else 'Answered' if row['state'] == 'answered' else 'Closed') + '</li>'
+    if row['state'] == 'open' and row.get('looks_done_at'):
+        body += '<li class="wait">Looks done</li>'
     body += '<li>' + e('From: ' + cards.who(data)[1]) + '</li>'
     if row['due_at']:
         body += '<li>' + e('Due: ' + render.time(row['due_at'], person)) + '</li>'
@@ -104,6 +118,51 @@ def request_intro(row, data, person, *, board=False):
                  + e(row['board_thread_title'][:40]) + '</a></li>')
     body += '</ul><h1>' + (f'<a href="/web/a/{row["id"]}">' + e(row['question']) + '</a>' if board else e(row['question'])) + '</h1><p class="ask">' + e(cards.first_line(data)) + '</p>'
     return body
+
+
+async def looks_done_section(conn, row, person, csrf, stamp, *, board=False):
+    ev = row.get('looks_done_evidence')
+    if row['state'] != 'open' or not row.get('looks_done_at') or not isinstance(ev, dict):
+        return ''
+    kind = ev.get('kind')
+    detail = ''
+    if kind in {'github_issue', 'github_pr'}:
+        url = ev.get('url') or ''
+        ref = ev.get('ref') or url
+        link = markdown.link(url, ref) if url and (safe_link(url) or markdown.safe_url(url)) else e(ref)
+        title = ev.get('title')
+        title_part = f' — {e(title)}' if title and title != ref else ''
+        verb = 'merged' if kind == 'github_pr' else 'closed'
+        closed_at = evidence.parse_timestamp(ev.get('closed_at'))
+        when = f' on {e(render.time(closed_at, person))}' if closed_at else ''
+        detail = f'<div class="body prose"><p>{link}{title_part} was {verb}{when}.</p></div>'
+    elif kind == 'saved_item':
+        ref = ev.get('ref') or ''
+        item = await items.get(conn, ref, principal='person:' + person['key']) if proof.saved_ref(ref) else None
+        title = (item['title'] if item else None) or ev.get('title') or ref
+        label = f'{ref} — {title}' if title != ref else ref
+        url = ev.get('url') or ''
+        label_html = (markdown.link(url, label)
+                      if url and (safe_link(url) or markdown.safe_url(url)) else e(label))
+        created_at = ((item['source_at'] or item['created_at'])
+                      if item else evidence.parse_timestamp(ev.get('created_at')))
+        when = f' · {e(render.time(created_at, person))}' if created_at else ''
+        detail = f'<div class="body prose"><p>Newer saved item: {label_html}{when}</p></div>'
+        if item and not board:
+            text = re.sub(r'\A\s*# [^\n]*\n?', '', item['body'])
+            detail += prose(text)
+    else:
+        url = ev.get('url') or ''
+        ref = ev.get('ref') or url
+        link = markdown.link(url, ref) if url and (safe_link(url) or markdown.safe_url(url)) else e(ref)
+        detail = f'<div class="body prose"><p>Evidence: {link}</p></div>'
+    actions = ''
+    if person['id'] == row['owner_person_id']:
+        actions = ('<div class="in">'
+                   + action_form(row['id'], csrf, stamp, action='done', label='Done', primary=True, board=board)
+                   + action_form(row['id'], csrf, stamp, action='still_open', label='Still open', primary=False, board=board)
+                   + '</div>')
+    return '<section class="block looks-done"><h2>Looks done</h2>' + detail + actions + '</section>'
 
 
 async def request_blocks(ctx, conn, row, person):
@@ -188,8 +247,13 @@ async def page(ctx, conn, row, person, token, *, message=''):
             answer = next((o['label'] for o in row['options'] if o['id'] == row['answer_option']), row['answer_text'] or '')
             name = 'You' if mine else owner.get('name', 'Unknown')
             body += render.notice(f"{name} answered on {render.time(row['answered_at'], person)}: {answer}")
+    elif row['state'] == 'cancelled' and row.get('closed_by_agent') and row.get('close_evidence_url'):
+        url = row['close_evidence_url']
+        link = markdown.link(url, url) if safe_link(url) or markdown.safe_url(url) else e(url)
+        body += f'<p class="notice">Closed by {e(row["closed_by_agent"])}, evidence: {link}</p>'
     elif row['state'] != 'open':
         body += render.notice('This question is closed. No answer is needed.')
+    body += await looks_done_section(conn, row, person, csrf, stamp)
     body += await request_blocks(ctx, conn, row, person)
     body += await request_proof(conn, row, person)
     details = [o for o in row['options'] if o.get('detail')]
@@ -205,6 +269,7 @@ async def route(ctx, request, ask_id, *, file_position=None):
     from illo.tasks.pages.web import form_data, html, missing, origin_ok, redirect
 
     token = request.cookies.get(signin.SESSION_COOKIE, '')
+    answered = None
     async with ctx.pool.connection() as conn:
         person = await signin.session(conn, token)
         if not person:
@@ -230,37 +295,49 @@ async def route(ctx, request, ask_id, *, file_position=None):
         if not await service.is_live(conn, row):
             row = await ledger.page_read(conn, ask_id, person['id'])
             return html(await page(ctx, conn, row, person, token, message='This question is closed. No answer is needed.'))
-        option, text = values.get('option'), values.get('text', '')
-        if option is not None and not any(o['id'] == option for o in row['options']):
-            return html(render.document('<main><p>This action is not available.</p></main>'), 403)
-        if option is None and (not text.strip() or len(text) > 4000):
-            return html(await page(ctx, conn, row, person, token, message='Give an answer of 1 to 4,000 characters.'))
-        try:
-            answered = await service.answer(conn, ask_id, person['id'], option=option,
-                                            text=text if option is None else None, workspace=ctx.workspace)
-        except board_ledger.BoardError as exc:
-            return html(await page(ctx, conn, row, person, token, message=str(exc)))
-        if not answered:
-            row = await ledger.page_read(conn, ask_id, person['id'])
-            return html(await page(ctx, conn, row, person, token, message='This question is closed. No answer is needed.'))
-        await audit.write(conn, principal='person:' + person['key'], tool='ask_answer', args={'id': ask_id},
-                          decision='allow', reason='The person answers on the request page.', target=f'ask {ask_id}')
+        action = values.get('action')
         destination = f'/web/board#a{ask_id}' if values.get('from') == 'board' else f'/web/a/{ask_id}'
-        from illo.tasks.pages.board_thread import bigint, path
+        if action == 'still_open':
+            await asks_ledger.dismiss_looks_done(conn, ask_id, person_id=person['id'])
+            await audit.write(conn, principal='person:' + person['key'], tool='ask_still_open', args={'id': ask_id},
+                              decision='allow', reason='The person cleared the looks-done mark on the request page.',
+                              target=f'ask {ask_id}')
+        else:
+            if action == 'done':
+                option, text = None, evidence.done_answer_text(row)
+            elif action is not None:
+                return html(render.document('<main><p>This action is not available.</p></main>'), 403)
+            else:
+                option, text = values.get('option'), values.get('text', '')
+                if option is not None and not any(o['id'] == option for o in row['options']):
+                    return html(render.document('<main><p>This action is not available.</p></main>'), 403)
+                if option is None and (not text.strip() or len(text) > 4000):
+                    return html(await page(ctx, conn, row, person, token, message='Give an answer of 1 to 4,000 characters.'))
+            try:
+                answered = await service.answer(conn, ask_id, person['id'], option=option,
+                                                text=text if option is None else None, workspace=ctx.workspace)
+            except board_ledger.BoardError as exc:
+                return html(await page(ctx, conn, row, person, token, message=str(exc)))
+            if not answered:
+                row = await ledger.page_read(conn, ask_id, person['id'])
+                return html(await page(ctx, conn, row, person, token, message='This question is closed. No answer is needed.'))
+            await audit.write(conn, principal='person:' + person['key'], tool='ask_answer', args={'id': ask_id},
+                              decision='allow', reason='The person answers on the request page.', target=f'ask {ask_id}')
+            from illo.tasks.pages.board_thread import bigint, path
 
-        back = values.get('back', '')
-        thread_id = bigint(back[7:]) if back.startswith('thread:') else None
-        if thread_id is not None and (post_id := answered.get('board_post_id')) is not None:
-            bound = await one(conn, f"""SELECT 1 FROM board_threads b
-                JOIN board_posts answered ON answered.thread_id=b.id AND answered.id=%(post_id)s
-                WHERE b.id=%(thread_id)s AND {board_ledger.VISIBLE} AND (
-                    EXISTS (SELECT 1 FROM board_posts p WHERE p.thread_id=b.id AND p.ask_id=%(ask_id)s)
-                    OR EXISTS (SELECT 1 FROM board_escalations es WHERE es.thread_id=b.id AND es.ask_id=%(ask_id)s)
-                )""", {'thread_id': thread_id, 'ask_id': ask_id, 'person_id': person['id'], 'post_id': post_id})
-            if bound:
-                destination = f'{path(thread_id)}#post-{post_id}'
+            back = values.get('back', '')
+            thread_id = bigint(back[7:]) if back.startswith('thread:') else None
+            if thread_id is not None and (post_id := answered.get('board_post_id')) is not None:
+                bound = await one(conn, f"""SELECT 1 FROM board_threads b
+                    JOIN board_posts answered ON answered.thread_id=b.id AND answered.id=%(post_id)s
+                    WHERE b.id=%(thread_id)s AND {board_ledger.VISIBLE} AND (
+                        EXISTS (SELECT 1 FROM board_posts p WHERE p.thread_id=b.id AND p.ask_id=%(ask_id)s)
+                        OR EXISTS (SELECT 1 FROM board_escalations es WHERE es.thread_id=b.id AND es.ask_id=%(ask_id)s)
+                    )""", {'thread_id': thread_id, 'ask_id': ask_id, 'person_id': person['id'], 'post_id': post_id})
+                if bound:
+                    destination = f'{path(thread_id)}#post-{post_id}'
     await service.refresh_ask(ctx, ask_id)
-    if scout_finding := answered.get('scout_task_finding'):
+    if answered and (scout_finding := answered.get('scout_task_finding')):
         from illo.deep import findings
 
         await findings.trigger_task_from_finding(

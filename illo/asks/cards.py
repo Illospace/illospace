@@ -110,6 +110,46 @@ def proof_sections(proof, saved, order=None):
     return blocks
 
 
+def looks_done_text(ev: dict) -> str:
+    from illo.asks.evidence import format_utc
+
+    kind = ev.get("kind")
+    if kind in {"github_issue", "github_pr"}:
+        url = ev.get("url") or ""
+        ref = ev.get("ref") or url
+        link = f"<{escape(url).replace('|', '%7C')}|{escape(ref)}>" if url else escape(ref)
+        verb = "merged" if kind == "github_pr" else "closed"
+        when = format_utc(ev.get("closed_at"))
+        tail = f" {verb} {when}." if when else f" {verb}."
+        return f"Looks done: {link}{tail}"
+    if kind == "saved_item":
+        ref = escape(ev.get("ref") or "saved item")
+        title = escape(ev.get("title") or "")
+        when = format_utc(ev.get("created_at"))
+        url = ev.get("url")
+        label = f"{ref} — {title}" if title and title != ev.get("ref") else ref
+        if url:
+            label = f"<{escape(url).replace('|', '%7C')}|{label}>"
+        tail = f" ({when})." if when else "."
+        return f"Looks done: newer item {label}{tail}"
+    ref = ev.get("url") or ev.get("ref") or ""
+    return f"Looks done: {escape(ref)}." if ref else "Looks done."
+
+
+def age_reminder_blocks(ask_id: int, text: str) -> list[dict]:
+    return [
+        section(escape(text)),
+        {
+            "type": "actions",
+            "elements": [
+                button("Done", f"ask:{ask_id}:done", True),
+                button("Still open", f"ask:{ask_id}:still_open"),
+                button("Cancel", f"ask:{ask_id}:cancel"),
+            ],
+        },
+    ]
+
+
 def ask_card(ask: dict, now: datetime | None = None) -> list[dict]:
     is_board = bool(ask.get("board_card") or ask.get("page_action"))
     if is_board:
@@ -147,6 +187,17 @@ def ask_card(ask: dict, now: datetime | None = None) -> list[dict]:
             if links:
                 blocks.append(section(links))
     if ask["state"] == "open":
+        if ask.get("looks_done_at") and isinstance(ask.get("looks_done_evidence"), dict):
+            blocks.append(section(looks_done_text(ask["looks_done_evidence"])))
+            blocks.append(
+                {
+                    "type": "actions",
+                    "elements": [
+                        button("Done", f"ask:{ask['id']}:done", True),
+                        button("Still open", f"ask:{ask['id']}:still_open"),
+                    ],
+                }
+            )
         details = [
             (f"• {escape(o['label'])}"
              + (" _(recommended)_" if is_board and o["id"] == ask.get("recommended_option") else "")
@@ -192,6 +243,14 @@ def ask_card(ask: dict, now: datetime | None = None) -> list[dict]:
         if ask["delivery_state"] == "acked":
             text += " · the agent has it"
         blocks.append(section(text))
+    elif ask["state"] == "cancelled" and ask.get("closed_by_agent") and ask.get("close_evidence_url"):
+        url = ask["close_evidence_url"]
+        safe_href = escape(url).replace("|", "%7C")
+        blocks.append(
+            section(
+                f"Closed by {escape(ask['closed_by_agent'])}, evidence: <{safe_href}|{escape(url)}>"
+            )
+        )
     else:
         blocks.append(section("This question is closed. No answer is needed."))
     context = []

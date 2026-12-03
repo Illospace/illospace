@@ -379,6 +379,24 @@ A token can have 20 open asks for each owner.
 An automatic answer can use only an option that the agent proposed and a matching rule of the owner.
 An answer that the model writes is a draft. The owner reads it and taps Send.
 
+Open asks with a lane still close automatically when their lane ends.
+Open asks without a lane are never answered silently, so Illo checks for completion evidence instead:
+
+- If `source_ref` or `proof` names a GitHub issue or pull request in a repository configured under `github.repositories`, Illo marks the ask as looking done when the issue closes as completed or the pull request merges. Open issues, issues closed as not planned, and pull requests closed without merging do not mark the ask.
+- If `source_ref` is `saved:<number>`, Illo marks the ask as looking done when a newer saved item visible to the owner names that `saved:<number>` as a source.
+- When marked, the Slack card and request page show the evidence link and time with **Done** and **Still open** buttons. **Done** records a person answer with the evidence link; **Still open** clears the mark and remembers that evidence key so it never marks the ask again.
+- An open ask with no lane, no `due_at`, and no evidence open for 7 days sends one reminder offering **Done**, **Still open**, and **Cancel**.
+
+### `ask_list`
+
+```json
+{"state":"open","owner":"ada","limit":20}
+```
+
+List visible asks without changing delivery state.
+Filter by `state` (`open` by default, `answered`, `cancelled`, `expired`, or `all`), `owner` (person key, email, GitHub login, or Slack id), `ask_id`, or `limit` (1 to 50).
+Each entry includes `looks_done`, `looks_done_at`, and `looks_done_evidence` when completion evidence is attached, and `closed_by_agent` and `close_evidence_url` when a requester agent closed the ask with evidence.
+
 ### `ask_pull`
 
 ```json
@@ -408,7 +426,14 @@ A token of the same person can acknowledge a delivered answer.
 You can also pass `ask_id`. Only an open ask becomes cancelled.
 Source references belong to the calling token. Ask ids also permit a new token of the same person.
 Illo records when an ask is cancelled. An answered ask cannot be cancelled.
-One message serves one request: a new ask can reuse the card of a recently cancelled ask.
+When closing an ask because the work is done, pass an `evidence_url` (`http` or `https`):
+
+```json
+{"ask_id":42,"evidence_url":"https://github.com/Acme/widget/issues/12"}
+```
+
+With `evidence_url`, Illo records `closed_by_agent` and `close_evidence_url`, displays `Closed by <agent>, evidence: <url>` on the Slack card, request page, and `ask_list`, and sends the owner one notice.
+One message serves one request: a new ask can reuse the card of a recently cancelled ask that has no `close_evidence_url`.
 The token and owner must match, and the cancel must be less than 10 minutes old.
 Illo updates that card. Old buttons stop working, and thread answers go to the new ask.
 

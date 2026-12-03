@@ -37,14 +37,16 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
     if last_line:
         summary += "\n" + last_line
     author_login = (item.get("user") or {}).get("login") if isinstance(item.get("user"), dict) else None
+    is_pr = item.get("pull_request") is not None or "merged" in item or "merged_at" in item
+    default_kind = "pull" if is_pr else "issues"
     links = [
         {
-            "url": item.get("html_url", f"https://github.com/{repo}/issues/{item['number']}"),
+            "url": item.get("html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"),
             "kind": "github",
             **({"author_login": author_login} if author_login else {}),
         }
     ]
-    if "pull_request" in item or "merged" in item:
+    if is_pr:
         patterns = {
             "closes": r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
             "refs": r"\b(?:refs?|related to)\s+#(\d+)\b",
@@ -66,8 +68,11 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
         links=links,
         repo=repo,
     )
-    if item.get("closed_at"):
-        closed_at = datetime.fromisoformat(item["closed_at"].replace("Z", "+00:00"))
+    closed_ts = item.get("closed_at") or item.get("merged_at")
+    if not closed_ts and isinstance(item.get("pull_request"), dict):
+        closed_ts = item["pull_request"].get("merged_at")
+    if closed_ts:
+        closed_at = datetime.fromisoformat(closed_ts.replace("Z", "+00:00"))
         await conn.execute("UPDATE lanes SET closed_at=%s WHERE id=%s", (closed_at, row["id"]))
     elif old and state in {"done", "failed"} and old["closed_at"]:
         await conn.execute(
@@ -99,8 +104,16 @@ def item_state(item: dict, label_map: dict[str, str]) -> str:
     if item.get("state") == "closed":
         if item.get("state_reason") == "not_planned":
             return "failed"
-        if ("pull_request" in item or "merged" in item) and not item.get("merged"):
-            return "failed"
+        pr_info = item.get("pull_request")
+        is_pr = pr_info is not None or "merged" in item or "merged_at" in item
+        if is_pr:
+            merged = bool(
+                item.get("merged")
+                or item.get("merged_at")
+                or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
+            )
+            if not merged:
+                return "failed"
         return "done"
     labels = {v["name"] if isinstance(v, dict) else v for v in item.get("labels", [])}
     for label, state in label_map.items():

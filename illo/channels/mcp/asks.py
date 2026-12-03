@@ -174,6 +174,11 @@ def _ask_summary(ctx, row: dict) -> dict:
         "page_url": page_url,
         "delivered_to_slack": bool(row["card_sent_at"] or row["slack_ts"]),
         "card_sent_at": row["card_sent_at"],
+        "looks_done": bool(row.get("looks_done_at")),
+        "looks_done_at": row.get("looks_done_at"),
+        "looks_done_evidence": row.get("looks_done_evidence"),
+        "closed_by_agent": row.get("closed_by_agent"),
+        "close_evidence_url": row.get("close_evidence_url"),
         "answer_option": option,
         "answer_text": row["answer_text"],
         "answered_by": row["answered_by"],
@@ -219,10 +224,30 @@ async def ack(ctx, args: dict) -> dict:
 
 
 async def cancel(ctx, args: dict) -> dict:
-    row = await mcp.cancel_ask(ctx.conn, ctx.token, args["ask_id"], args["source_ref"])
-    if not row:
-        raise ValueError("The ask was not found")
-    return {"ask_id": row["id"], "state": row["state"]}
+    evidence_url = args.get("evidence_url")
+    if evidence_url and (contains_secret(evidence_url) or has_hidden_format(evidence_url)):
+        raise Refusal("Evidence URL cannot contain secrets or hidden control characters.")
+    _, agent_label = _delegation_info(ctx.app.workspace, ctx.token)
+    async with ctx.conn.transaction():
+        row, changed = await mcp.cancel_ask(
+            ctx.conn,
+            ctx.token,
+            args["ask_id"],
+            args["source_ref"],
+            closed_by_agent=agent_label if evidence_url else None,
+            close_evidence_url=evidence_url,
+        )
+        if not row:
+            raise ValueError("The ask was not found")
+    await ctx.conn.commit()
+    if changed and evidence_url:
+        await asks_service.notify_agent_cancel(ctx.app, ctx.conn, row, agent_label, evidence_url)
+    result = {"ask_id": row["id"], "state": row["state"]}
+    if row.get("closed_by_agent"):
+        result["closed_by_agent"] = row["closed_by_agent"]
+    if row.get("close_evidence_url"):
+        result["close_evidence_url"] = row["close_evidence_url"]
+    return result
 
 
 def _delegation_info(workspace, token: dict) -> tuple[dict, str]:

@@ -195,7 +195,7 @@ class AskCreate(Arguments):
 
 
 class AskList(Arguments):
-    state: Literal["open", "answered", "all"] = "open"
+    state: Literal["open", "answered", "cancelled", "expired", "all"] = "open"
     owner: str | None = None
     ask_id: int | None = Field(default=None, gt=0)
     limit: int = Field(default=20, ge=1, le=50)
@@ -212,11 +212,18 @@ class AskAck(Arguments):
 class AskCancel(Arguments):
     ask_id: int | None = Field(default=None, gt=0)
     source_ref: str | None = Field(default=None, min_length=1)
+    evidence_url: str | None = Field(default=None, min_length=1, max_length=2000)
 
     @model_validator(mode="after")
     def require_reference(self):
         if (self.ask_id is None) == (self.source_ref is None):
             raise ValueError("Give ask_id or source_ref")
+        if self.evidence_url is not None:
+            from illo.tasks.pages.markdown import safe_url
+
+            check_ask_text(self.evidence_url)
+            if not safe_url(self.evidence_url):
+                raise Refusal("evidence_url must be a valid http or https URL")
         return self
 
 

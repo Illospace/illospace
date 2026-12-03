@@ -28,7 +28,7 @@ RULE_PROFILES = frozenset({"person_dm", "agent_request"})
 class ListArgs(Arguments):
     owner: str | None = None
     requester: str | None = None
-    state: Literal["open", "answered", "all"] = "open"
+    state: Literal["open", "answered", "cancelled", "expired", "all"] = "open"
     limit: int = Field(default=15, ge=1, le=40)
 
 
@@ -86,7 +86,7 @@ async def asks_list(ctx, args):
         values,
         ask,
         total=values[0]["total"] if values else 0,
-        hint="Pass owner=, requester=, state= ('open', 'answered', 'all'), or limit= to read more asks.",
+        hint="Pass owner=, requester=, state= ('open', 'answered', 'cancelled', 'expired', 'all'), or limit= to read more asks.",
     )
     return Compact(data_text("asks", result.text), result.private)
 
@@ -102,6 +102,10 @@ async def asks_get(ctx, args):
         "Recommended: " + str(row["recommended_option"] or "none"),
         "Proof: " + body(json_text(row["proof"])),
     ]
+    if row.get("looks_done_at") and row.get("looks_done_evidence"):
+        text.append("Looks done: " + json_text(row["looks_done_evidence"]))
+    if row.get("closed_by_agent") and row.get("close_evidence_url"):
+        text.append(f"Closed by {row['closed_by_agent']}, evidence: {row['close_evidence_url']}")
     return Compact(data_text("asks", "\n".join(text)), row["visibility"] == "private")
 
 

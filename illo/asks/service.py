@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from illo import slackapi
-from illo.asks import cards, proof
+from illo.asks import cards, evidence, proof
 from illo.connectors.http import private_http_logs
 from illo.db import one
 from illo.ledger import ask_workflow as ledger
@@ -121,6 +121,35 @@ async def notify_agent_answer(ctx, conn, answered: dict, agent_label: str) -> No
         pass
 
 
+async def notify_agent_cancel(
+    ctx, conn, cancelled: dict, agent_label: str, evidence_url: str
+) -> None:
+    """Update the owner's Slack card and post one concise notice after an agent closes an ask with evidence."""
+    if not ctx.slack_client:
+        return
+    try:
+        async with conn.transaction():
+            await sync_card(ctx, conn, cancelled, force=True)
+        await conn.commit()
+    except Exception:
+        pass
+    notice = f"Closed ask #{cancelled['id']} by {agent_label}, evidence: {evidence_url}"
+    try:
+        if cancelled.get("slack_channel") and cancelled.get("slack_ts"):
+            await slackapi.post_message(
+                ctx,
+                cancelled["slack_channel"],
+                notice,
+                thread_ts=cancelled["slack_ts"],
+                client_msg_id=message_id("ask_agent_cancel", cancelled["id"]),
+            )
+        else:
+            person = await one(conn, "SELECT * FROM people WHERE id=%s", (cancelled["owner_person_id"],))
+            await post_dm(ctx, person, notice, None, "ask_agent_cancel", cancelled["id"])
+    except Exception:
+        pass
+
+
 async def sync_card(ctx, conn, ask, *, force=False):
     if await asks.is_board_ask(conn, ask):
         from illo.board import acl
@@ -186,6 +215,11 @@ async def tick(ctx, *, force=False):
     async with ctx.pool.connection() as conn:
         await ledger.close_stale(conn)
         await ledger.expire(conn)
+    try:
+        await evidence.check_done_evidence(ctx)
+    except Exception:
+        log.error("Could not check completion evidence for open asks")
+    async with ctx.pool.connection() as conn:
         ids = await ledger.asks_to_check(conn)
     for row in ids:
         try:
