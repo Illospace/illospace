@@ -18,7 +18,8 @@ log = logging.getLogger(__name__)
 
 _URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _SCHEMELESS_URL_RE = re.compile(
-    r"(?:(?<![\w/:])//[^\s/]\S*|(?<![\w/.:-])www\.\S+)",
+    # "//" after ":" is part of a scheme URL, which the next step parses. "www." after ":" is a URL.
+    r"(?:(?<![\w/:])//[^\s/]\S*|(?<![\w/.-])www\.\S+)",
     re.IGNORECASE,
 )
 _GITHUB_PATH_RE = re.compile(

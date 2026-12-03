@@ -2404,6 +2404,7 @@ def test_schemeless_url_with_nested_github_url_gives_no_reference():
     for text in (
         "//example.invalid/?next=https://github.com/acme/widget/issues/12",
         "www.example.invalid/?next=https://github.com/acme/widget/issues/12",
+        "URL:www.example.invalid/?issue=widget#12",
     ):
         assert (
             evidence.extract_github_refs({"source_ref": "nested", "proof": {"text": text}}, ["acme/widget"])
@@ -2412,6 +2413,9 @@ def test_schemeless_url_with_nested_github_url_gives_no_reference():
     assert evidence.extract_github_refs(
         {"source_ref": "https://github.com/acme/widget/issues/16"}, ["acme/widget"]
     ) == [("acme/widget", 16)]
+    assert evidence.extract_github_refs(
+        {"source_ref": "https://www.github.com/acme/widget/issues/17"}, ["acme/widget"]
+    ) == []
 
 
 async def test_backfill_skips_when_fetched_item_disagrees_with_lane(ctx):
