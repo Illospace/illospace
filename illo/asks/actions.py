@@ -2,10 +2,13 @@
 
 import re
 
+from illo.asks import cards, evidence
 from illo.asks.cards import can_always
 from illo.asks.service import answer, is_live, refresh_ask
+from illo.board import doors
+from illo.connectors.http import private_http_logs
 from illo.ledger import ask_workflow as ledger
-from illo.ledger import board, rules
+from illo.ledger import asks, board, rules
 
 
 def in_card_dm(person, action, row):
@@ -16,6 +19,20 @@ def in_card_dm(person, action, row):
         and row["slack_channel"].startswith("D")
         and action.get("channel") == row["slack_channel"]
         and action.get("message_ts") == row["slack_ts"]
+    )
+
+
+def in_card_or_reminder_dm(person, action, row):
+    return (
+        person["active"]
+        and row["owner_person_id"] == person["id"]
+        and row["slack_channel"]
+        and row["slack_channel"].startswith("D")
+        and action.get("channel") == row["slack_channel"]
+        and (
+            action.get("message_ts") == row["slack_ts"]
+            or (bool(row["slack_ts"]) and action.get("thread_ts") == row["slack_ts"])
+        )
     )
 
 
@@ -44,13 +61,98 @@ async def handle(ctx, person, action):
 
     await recover_card(ctx, person, ask_id, action)
     notice = None
+    reminder_reply_update = None
     scout_finding = None
+    stale_evidence = False
     async with ctx.pool.connection() as conn:
         ask = await board.lock_for_ask(conn, ask_id)
-        if not ask or not in_card_dm(person, action, ask):
+        if not ask:
             return
+        allowed_dm = (
+            in_card_or_reminder_dm(person, action, ask)
+            if operation in {"age_done", "age_still_open", "age_cancel"}
+            else in_card_dm(person, action, ask)
+        )
+        if not allowed_dm:
+            return
+        from_reminder = bool(action.get("message_ts") and action.get("message_ts") != ask.get("slack_ts"))
         if not await is_live(conn, ask):
             notice = "This question is closed. No answer is needed."
+            if from_reminder:
+                reminder_reply_update = notice
+        elif operation in {"done", "still_open"}:
+            current_token = evidence.mark_token(ask)
+            clicked_token = action.get("value") or ""
+            if not current_token or not clicked_token or clicked_token != current_token:
+                stale_evidence = True
+            elif not await evidence.evidence_still_qualifies(conn, ask, owner_key=person["key"]):
+                current_key = ask["looks_done_evidence"]["key"]
+                await asks.clear_looks_done(conn, ask_id, expected_key=current_key)
+                stale_evidence = True
+            elif operation == "done":
+                done_text = evidence.done_answer_text(ask)
+                try:
+                    async with conn.transaction():
+                        answered = await answer(
+                            conn,
+                            ask_id,
+                            person["id"],
+                            option=None,
+                            text=done_text,
+                            workspace=ctx.workspace,
+                        )
+                except board.BoardError as exc:
+                    answered = None
+                    notice = str(exc)
+                else:
+                    if not answered:
+                        return
+                    scout_finding = answered.get("scout_task_finding")
+            else:
+                current_key = ask["looks_done_evidence"]["key"]
+                await asks.dismiss_looks_done(
+                    conn, ask_id, person_id=person["id"], expected_key=current_key
+                )
+        elif operation == "age_done":
+            done_text = "Done"
+            if ask.get("looks_done_at") is not None:
+                if await evidence.evidence_still_qualifies(conn, ask, owner_key=person["key"]):
+                    done_text = evidence.done_answer_text(ask)
+                else:
+                    ev = ask.get("looks_done_evidence")
+                    current_key = ev.get("key") if isinstance(ev, dict) else None
+                    await asks.clear_looks_done(conn, ask_id, expected_key=current_key)
+            try:
+                async with conn.transaction():
+                    answered = await answer(
+                        conn,
+                        ask_id,
+                        person["id"],
+                        option=None,
+                        text=done_text,
+                        workspace=ctx.workspace,
+                    )
+            except board.BoardError as exc:
+                answered = None
+                notice = str(exc)
+            else:
+                if not answered:
+                    return
+                scout_finding = answered.get("scout_task_finding")
+                if from_reminder:
+                    reminder_reply_update = "Marked as done."
+        elif operation == "age_still_open":
+            if from_reminder:
+                reminder_reply_update = "Kept open."
+        elif operation == "age_cancel":
+            async with conn.transaction():
+                cancelled = await asks.cancel(conn, ask_id)
+                if cancelled:
+                    await doors.close_board_for_ask(conn, ask_id, reason="ask_cancelled")
+            if from_reminder:
+                reminder_reply_update = (
+                    "Cancelled." if cancelled else "This question is closed. No answer is needed."
+                )
         elif operation == "other":
             await ledger.await_text(conn, ask_id)
             notice = "Reply in this thread with your answer."
@@ -99,9 +201,23 @@ async def handle(ctx, person, action):
                 )
         else:
             return
-    if notice:
+    if reminder_reply_update and ctx.slack_client:
+        try:
+            with private_http_logs():
+                await ctx.slack_client.chat_update(
+                    channel=action["channel"],
+                    ts=action["message_ts"],
+                    text=reminder_reply_update,
+                    blocks=[cards.section(reminder_reply_update)],
+                )
+        except Exception:
+            pass
+    elif notice:
         await thread_notice(ctx, ask, notice)
-    await refresh_ask(ctx, ask_id)
+    if stale_evidence:
+        await refresh_ask(ctx, ask_id, force=True)
+    else:
+        await refresh_ask(ctx, ask_id)
     if scout_finding:
         from illo.deep import findings
 

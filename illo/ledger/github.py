@@ -14,6 +14,95 @@ async def lock_repository(conn: Connection, repo: str) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"github:{repo}",))
 
 
+def completion_fields(item: dict) -> dict:
+    """Compute canonical GitHub completion metadata stored inside the github link entry."""
+    pr_info = item.get("pull_request")
+    is_pr = pr_info is not None or "merged" in item or "merged_at" in item
+    is_closed = item.get("state") == "closed"
+    closed_reason = item.get("state_reason") if is_closed and not is_pr else None
+    merged = bool(
+        is_pr
+        and is_closed
+        and (
+            item.get("merged")
+            or item.get("merged_at")
+            or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
+        )
+    )
+    return {
+        "item_type": "pull" if is_pr else "issue",
+        "closed_reason": closed_reason,
+        "merged": merged,
+    }
+
+
+def _snapshot_matches_lane(lane: dict, item: dict, label_map: dict[str, str]) -> bool:
+    """Backfill only when the fetched item has the same state and close time as the lane."""
+    if item_state(item, label_map) != lane.get("state"):
+        return False
+    raw = item.get("closed_at") or item.get("merged_at")
+    if not raw and isinstance(item.get("pull_request"), dict):
+        raw = item["pull_request"].get("merged_at")
+    fetched = datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else None
+    return fetched == lane.get("closed_at")
+
+
+async def backfill_or_sync_item(
+    conn: Connection, repo: str, item: dict, label_map: dict[str, str]
+) -> dict:
+    """Create a missing GitHub lane, or backfill only completion fields on a legacy lane.
+
+    Caller must hold `lock_repository(conn, repo.lower())`. Never overwrites an existing
+    lane's state, closed_at, title, summary, or other links.
+    """
+    ext_lower = f"{repo.lower()}#{item['number']}"
+    existing = await one(
+        conn,
+        "SELECT * FROM lanes WHERE source='github' AND lower(external_id)=%s FOR UPDATE",
+        (ext_lower,),
+    )
+    if existing is None:
+        return await sync_item(conn, repo, item, label_map)
+
+    existing_links = list(existing.get("links") or [])
+    gh_index = next(
+        (
+            idx
+            for idx, entry in enumerate(existing_links)
+            if isinstance(entry, dict) and entry.get("kind") == "github"
+        ),
+        None,
+    )
+    if gh_index is not None and existing_links[gh_index].get("item_type"):
+        return existing
+    if not _snapshot_matches_lane(existing, item, label_map):
+        # The lane and the fetched item disagree (a newer or older change). The poller owns
+        # the lane, so leave it unchanged until it syncs the item.
+        return existing
+
+    completion = completion_fields(item)
+    if gh_index is not None:
+        updated_links = list(existing_links)
+        updated_links[gh_index] = {**existing_links[gh_index], **completion}
+    else:
+        default_kind = "pull" if completion["item_type"] == "pull" else "issues"
+        updated_links = [
+            *existing_links,
+            {
+                "url": item.get(
+                    "html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"
+                ),
+                "kind": "github",
+                **completion,
+            },
+        ]
+    await conn.execute(
+        "UPDATE lanes SET links=%s WHERE id=%s",
+        (Jsonb(updated_links), existing["id"]),
+    )
+    return await one(conn, "SELECT * FROM lanes WHERE id=%s", (existing["id"],))
+
+
 async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str, str]) -> dict:
     external_id = f"{repo}#{item['number']}"
     old = await one(
@@ -37,14 +126,18 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
     if last_line:
         summary += "\n" + last_line
     author_login = (item.get("user") or {}).get("login") if isinstance(item.get("user"), dict) else None
+    completion = completion_fields(item)
+    is_pr = completion["item_type"] == "pull"
+    default_kind = "pull" if is_pr else "issues"
     links = [
         {
-            "url": item.get("html_url", f"https://github.com/{repo}/issues/{item['number']}"),
+            "url": item.get("html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"),
             "kind": "github",
+            **completion,
             **({"author_login": author_login} if author_login else {}),
         }
     ]
-    if "pull_request" in item or "merged" in item:
+    if is_pr:
         patterns = {
             "closes": r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
             "refs": r"\b(?:refs?|related to)\s+#(\d+)\b",
@@ -66,8 +159,11 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
         links=links,
         repo=repo,
     )
-    if item.get("closed_at"):
-        closed_at = datetime.fromisoformat(item["closed_at"].replace("Z", "+00:00"))
+    closed_ts = item.get("closed_at") or item.get("merged_at")
+    if not closed_ts and isinstance(item.get("pull_request"), dict):
+        closed_ts = item["pull_request"].get("merged_at")
+    if closed_ts:
+        closed_at = datetime.fromisoformat(closed_ts.replace("Z", "+00:00"))
         await conn.execute("UPDATE lanes SET closed_at=%s WHERE id=%s", (closed_at, row["id"]))
     elif old and state in {"done", "failed"} and old["closed_at"]:
         await conn.execute(
@@ -99,8 +195,16 @@ def item_state(item: dict, label_map: dict[str, str]) -> str:
     if item.get("state") == "closed":
         if item.get("state_reason") == "not_planned":
             return "failed"
-        if ("pull_request" in item or "merged" in item) and not item.get("merged"):
-            return "failed"
+        pr_info = item.get("pull_request")
+        is_pr = pr_info is not None or "merged" in item or "merged_at" in item
+        if is_pr:
+            merged = bool(
+                item.get("merged")
+                or item.get("merged_at")
+                or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
+            )
+            if not merged:
+                return "failed"
         return "done"
     labels = {v["name"] if isinstance(v, dict) else v for v in item.get("labels", [])}
     for label, state in label_map.items():

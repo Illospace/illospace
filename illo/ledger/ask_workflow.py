@@ -209,6 +209,38 @@ async def due_asks(conn: Connection):
     )
 
 
+async def stale_no_lane_asks(conn: Connection):
+    """Open asks with no lane, no due_at, and no looks-done evidence after 7 days."""
+    return await all_rows(
+        conn,
+        f"""SELECT a.id FROM asks a
+        WHERE a.state='open'
+          AND a.lane_id IS NULL
+          AND a.due_at IS NULL
+          AND a.looks_done_at IS NULL
+          AND a.reminded_at IS NULL
+          AND a.slack_ts IS NOT NULL
+          AND a.created_at <= now() - interval '7 days'
+          AND (a.expires_at IS NULL OR a.expires_at > now())
+          AND NOT {asks.BOARD_NATIVE_SQL}
+        ORDER BY a.id""",
+    )
+
+
+async def open_no_lane_asks(conn: Connection):
+    """Open asks with no lane that are eligible for done-evidence checks and re-verification."""
+    return await all_rows(
+        conn,
+        """SELECT a.*, p.key AS owner_key
+        FROM asks a
+        LEFT JOIN people p ON p.id=a.owner_person_id AND p.active
+        WHERE a.state='open'
+          AND a.lane_id IS NULL
+          AND (a.expires_at IS NULL OR a.expires_at > now())
+        ORDER BY a.id""",
+    )
+
+
 async def mark_reminded(conn: Connection, ask_id):
     await conn.execute("UPDATE asks SET reminded_at=now() WHERE id=%s", (ask_id,))
 

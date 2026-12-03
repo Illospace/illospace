@@ -214,17 +214,119 @@ async def answer_with_rule(conn: Connection, ask_id: int, rule_id: int, *, allow
         return row
 
 
-async def cancel(conn: Connection, ask_id: int) -> bool:
+async def cancel(
+    conn: Connection,
+    ask_id: int,
+    *,
+    closed_by_agent: str | None = None,
+    close_evidence_url: str | None = None,
+) -> bool:
     """Cancel an open ask after its source closes it. Trusted channel code calls this."""
     return bool(
         await one(
             conn,
-            f"""UPDATE asks a SET state='cancelled',cancelled_at=clock_timestamp()
+            f"""UPDATE asks a SET state='cancelled',cancelled_at=clock_timestamp(),
+              closed_by_agent=COALESCE(%s,closed_by_agent),
+              close_evidence_url=COALESCE(%s,close_evidence_url)
             WHERE id=%s AND state='open'
               AND NOT {BOARD_NATIVE_SQL}
             RETURNING id""",
-            (ask_id,),
+            (closed_by_agent, close_evidence_url, ask_id),
         )
+    )
+
+
+_UNSET = object()
+
+
+async def mark_looks_done(
+    conn: Connection,
+    ask_id: int,
+    evidence: dict,
+    *,
+    owner_person_id: int | None | object = _UNSET,
+    replace_key: str | None = None,
+) -> dict | None:
+    """Mark an open no-lane ask as looking done unless this evidence key was dismissed."""
+    key = evidence.get("key")
+    if not key:
+        raise ValueError("Evidence needs a stable key")
+    if owner_person_id is _UNSET:
+        return await one(
+            conn,
+            """UPDATE asks
+            SET looks_done_at=GREATEST(
+                  clock_timestamp(),
+                  COALESCE(looks_done_at + interval '1 microsecond', clock_timestamp())
+                ),
+                looks_done_evidence=%s
+            WHERE id=%s AND state='open' AND lane_id IS NULL
+              AND (
+                looks_done_at IS NULL
+                OR (%s::text IS NOT NULL AND looks_done_evidence->>'key' = %s)
+              )
+              AND (expires_at IS NULL OR expires_at>now())
+              AND NOT (looks_done_dismissed @> jsonb_build_array(%s::text))
+            RETURNING *""",
+            (Jsonb(evidence), ask_id, replace_key, replace_key, key),
+        )
+    return await one(
+        conn,
+        """UPDATE asks
+        SET looks_done_at=GREATEST(
+              clock_timestamp(),
+              COALESCE(looks_done_at + interval '1 microsecond', clock_timestamp())
+            ),
+            looks_done_evidence=%s
+        WHERE id=%s AND state='open' AND lane_id IS NULL
+          AND owner_person_id IS NOT DISTINCT FROM %s
+          AND (
+            looks_done_at IS NULL
+            OR (%s::text IS NOT NULL AND looks_done_evidence->>'key' = %s)
+          )
+          AND (expires_at IS NULL OR expires_at>now())
+          AND NOT (looks_done_dismissed @> jsonb_build_array(%s::text))
+        RETURNING *""",
+        (Jsonb(evidence), ask_id, owner_person_id, replace_key, replace_key, key),
+    )
+
+
+async def clear_looks_done(
+    conn: Connection, ask_id: int, *, expected_key: str | None = None
+) -> dict | None:
+    """Clear a looks-done mark when its evidence source no longer qualifies."""
+    return await one(
+        conn,
+        """UPDATE asks
+        SET looks_done_at = NULL,
+            looks_done_evidence = NULL
+        WHERE id=%s AND state='open' AND looks_done_at IS NOT NULL
+          AND (%s::text IS NULL OR looks_done_evidence->>'key' = %s)
+        RETURNING *""",
+        (ask_id, expected_key, expected_key),
+    )
+
+
+async def dismiss_looks_done(
+    conn: Connection, ask_id: int, *, person_id: int, expected_key: str | None = None
+) -> dict | None:
+    """Clear the looks-done mark and remember the dismissed evidence key for the owner."""
+    return await one(
+        conn,
+        """UPDATE asks
+        SET looks_done_dismissed = CASE
+              WHEN looks_done_evidence IS NOT NULL
+                AND looks_done_evidence->>'key' IS NOT NULL
+                AND NOT (looks_done_dismissed @> jsonb_build_array(looks_done_evidence->>'key'))
+              THEN looks_done_dismissed || jsonb_build_array(looks_done_evidence->>'key')
+              ELSE looks_done_dismissed
+            END,
+            looks_done_at = NULL,
+            looks_done_evidence = NULL
+        WHERE id=%s AND owner_person_id=%s AND state='open'
+          AND (%s::text IS NULL OR (looks_done_at IS NOT NULL AND looks_done_evidence->>'key' = %s))
+        RETURNING *""",
+        (ask_id, person_id, expected_key, expected_key),
     )
 
 
@@ -241,7 +343,9 @@ async def reassign(conn: Connection, ask_id: int, *, new_owner_id: int) -> dict 
             card_state='open',
             card_delivery_state='none',
             awaiting_text=false,
-            reminded_at=NULL
+            reminded_at=NULL,
+            looks_done_at=NULL,
+            looks_done_evidence=NULL
         WHERE id=%s AND state='open'
         RETURNING *""",
         (new_owner_id, ask_id),
@@ -306,6 +410,7 @@ async def compact_list(
         SELECT a.id,a.kind,a.state,left(a.question,160) AS question,a.due_at,
           a.options,a.answer_option,left(a.answer_text,200) AS answer_text,
           a.answered_at,a.card_sent_at,a.slack_ts,
+          a.looks_done_at,a.looks_done_evidence,a.closed_by_agent,a.close_evidence_url,
           p.key AS owner,req.key AS requester,
           l.title AS lane_title,l.links AS lane_links,
           COALESCE(l.visibility,'private') AS visibility,count(*) OVER () AS total,

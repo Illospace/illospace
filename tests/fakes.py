@@ -128,7 +128,8 @@ class FakeGitHubClient:
     async def get_issue(self, repo: str, number: int):
         self.calls.append({"method": "get_issue", "repo": repo, "number": number})
         return next(
-            (dict(i) for i in self._items(repo, self.issues) if i["number"] == number), None
+            (dict(i) for i in self._items(repo, self.issues + self.pulls) if i["number"] == number),
+            None,
         )
 
     async def create_issue(self, repo: str, title: str, body: str, *, labels=None):

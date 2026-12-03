@@ -253,7 +253,15 @@ async def ack_answer(conn, token, ask_id) -> dict | None:
     )
 
 
-async def cancel_ask(conn, token, ask_id, source_ref) -> dict | None:
+async def cancel_ask(
+    conn,
+    token,
+    ask_id,
+    source_ref,
+    *,
+    closed_by_agent: str | None = None,
+    close_evidence_url: str | None = None,
+) -> tuple[dict | None, bool]:
     """Source refs belong to the calling token; IDs also permit owner token rotation."""
     from illo.board import doors
     from illo.ledger import asks, board
@@ -267,21 +275,34 @@ async def cancel_ask(conn, token, ask_id, source_ref) -> dict | None:
         (token["person_id"], ask_id, ask_id, source_ref, source_ref, token["id"]),
     )
     if not found:
-        return None
+        return None, False
     row = await board.lock_for_ask(conn, found["id"])
     if not row or await asks.is_board_native(conn, row):
-        return None
+        return None, False
+    changed = False
     if row["state"] == "open":
-        await conn.execute("UPDATE asks SET state='cancelled',cancelled_at=clock_timestamp() WHERE id=%s", (row["id"],))
-        row["state"] = "cancelled"
+        updated = await one(
+            conn,
+            """UPDATE asks SET state='cancelled',cancelled_at=clock_timestamp(),
+              closed_by_agent=COALESCE(%s,closed_by_agent),
+              close_evidence_url=COALESCE(%s,close_evidence_url)
+            WHERE id=%s RETURNING *""",
+            (closed_by_agent, close_evidence_url, row["id"]),
+        )
+        if updated:
+            row = updated
+        else:
+            row["state"] = "cancelled"
+        changed = True
         await doors.close_board_for_ask(conn, row["id"], reason="no_longer_pending")
-    return row
+    return row, changed
 
 
 async def take_ask_card(conn, ask):
     """Reuse one recently cancelled card. Locks follow id order, as card workers do."""
     old = await one(conn, """SELECT id FROM asks WHERE requester_token_id=%s
         AND owner_person_id=%s AND state='cancelled' AND slack_ts IS NOT NULL
+        AND close_evidence_url IS NULL
         AND cancelled_at>clock_timestamp()-interval '10 minutes'
         ORDER BY cancelled_at DESC,id DESC LIMIT 1""",
         (ask['requester_token_id'], ask['owner_person_id']))
@@ -292,6 +313,7 @@ async def take_ask_card(conn, ask):
     previous = next(row for row in locked if row['id'] == old['id'])
     current = next(row for row in locked if row['id'] == ask['id'])
     eligible = await one(conn, """SELECT id FROM asks WHERE id=%s AND state='cancelled'
+        AND close_evidence_url IS NULL
         AND cancelled_at>clock_timestamp()-interval '10 minutes' AND slack_ts IS NOT NULL""", (previous['id'],))
     if not eligible or current['slack_ts']:
         return

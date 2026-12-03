@@ -80,6 +80,8 @@ def lane(row, *, reason=True):
 
 
 def ask(row):
+    from illo.asks.evidence import evidence_short
+
     state = row.get("state")
     answer_part = None
     if state == "answered":
@@ -90,6 +92,11 @@ def ask(row):
         chosen = short(option or row.get("answer_text"), 80)
         when = iso_date(row.get("answered_at"))
         answer_part = f"answered {chosen}" + (f" ({when})" if when else "") if chosen else "answered"
+    elif state == "open" and row.get("looks_done_at"):
+        ev_ref = evidence_short(row.get("looks_done_evidence"))
+        answer_part = f"looks done ({ev_ref})" if ev_ref else "looks done"
+    elif state == "cancelled" and row.get("closed_by_agent") and row.get("close_evidence_url"):
+        answer_part = f"closed by {row['closed_by_agent']}, evidence: {row['close_evidence_url']}"
     elif state and state != "open":
         answer_part = state
     return line(row["kind"], short(row["question"], 160),
