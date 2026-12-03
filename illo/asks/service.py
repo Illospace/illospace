@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from illo import slackapi
-from illo.asks import cards, evidence, proof
+from illo.asks import cards, proof
 from illo.connectors.http import private_http_logs
 from illo.db import one
 from illo.ledger import ask_workflow as ledger
@@ -215,10 +215,6 @@ async def tick(ctx, *, force=False):
     async with ctx.pool.connection() as conn:
         await ledger.close_stale(conn)
         await ledger.expire(conn)
-    try:
-        await evidence.check_done_evidence(ctx)
-    except Exception:
-        log.error("Could not check completion evidence for open asks")
     async with ctx.pool.connection() as conn:
         ids = await ledger.asks_to_check(conn)
     for row in ids:

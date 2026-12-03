@@ -67,8 +67,9 @@ async def waiting_frame(ctx, conn, kind, row, person, csrf, labels):
     if kind == 'a':
         data = await ask_workflow.card_data(conn, row)
         stamp = ask_page.seen(row)
-        return (ask_page.request_intro(row, data, person, board=True)
-                + await ask_page.looks_done_section(conn, row, person, csrf, stamp, board=True)
+        looks_done_html = await ask_page.looks_done_section(conn, row, person, csrf, stamp, board=True)
+        return (ask_page.request_intro(row, data, person, board=True, show_looks_done=bool(looks_done_html))
+                + looks_done_html
                 + await ask_page.request_blocks(ctx, conn, row, person)
                 + await ask_page.request_proof(conn, row, person, compact=True)
                 + ask_page.request_actions(row, person, csrf, stamp, board=True))

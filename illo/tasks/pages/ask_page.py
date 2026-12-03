@@ -23,6 +23,8 @@ def seen(row):
     fields = {key: row[key] for key in ('id', 'state', 'question', 'options', 'answered_at')}
     fields['answered_at'] = str(fields['answered_at'])
     fields['looks_done_at'] = str(row.get('looks_done_at'))
+    ev = row.get('looks_done_evidence')
+    fields['looks_done_key'] = ev.get('key') if isinstance(ev, dict) else None
     return hashlib.sha256(proof.compact(fields).encode()).hexdigest()
 
 
@@ -37,13 +39,14 @@ def form(ask_id, csrf, stamp, *, option=None, label='', primary=False, board=Fal
             + f'<button class="{"btn go" if primary else "btn"}">{e(label)}</button></form>')
 
 
-def action_form(ask_id, csrf, stamp, *, action, label, primary=False, board=False, back=''):
+def action_form(ask_id, csrf, stamp, *, action, label, evidence_key='', primary=False, board=False, back=''):
     return (f'<form method="post" action="/web/a/{ask_id}/answer">'
             f'<input type="hidden" name="csrf" value="{e(csrf)}">'
             f'<input type="hidden" name="seen" value="{e(stamp)}">'
             + ('<input type="hidden" name="from" value="board">' if board else '')
             + (f'<input type="hidden" name="back" value="{e(back)}">' if back else '')
             + f'<input type="hidden" name="action" value="{e(action)}">'
+            + (f'<input type="hidden" name="evidence_key" value="{e(evidence_key)}">' if evidence_key else '')
             + f'<button class="{"btn go" if primary else "btn"}">{e(label)}</button></form>')
 
 
@@ -98,7 +101,7 @@ async def value_html(conn, value, label, person, depth=0, *, compact=False, save
     return '<div class="body prose"><p>' + e(proof.scalar(value)) + '</p></div>'
 
 
-def request_intro(row, data, person, *, board=False):
+def request_intro(row, data, person, *, board=False, show_looks_done=None):
     owner = data['owner'] or {}
     mine = person['id'] == row['owner_person_id']
     body = '<ul class="chips">'
@@ -108,7 +111,8 @@ def request_intro(row, data, person, *, board=False):
         wait = 'you' if mine else owner.get('name', 'Unknown')
         body += '<li class="wait">' + e(f'Waits for {wait} · {since}') + '</li>'
     body += '<li>' + ('Open' if row['state'] == 'open' else 'Answered' if row['state'] == 'answered' else 'Closed') + '</li>'
-    if row['state'] == 'open' and row.get('looks_done_at'):
+    looks_done_visible = bool(row.get('looks_done_at')) if show_looks_done is None else bool(show_looks_done)
+    if row['state'] == 'open' and looks_done_visible:
         body += '<li class="wait">Looks done</li>'
     body += '<li>' + e('From: ' + cards.who(data)[1]) + '</li>'
     if row['due_at']:
@@ -139,16 +143,17 @@ async def looks_done_section(conn, row, person, csrf, stamp, *, board=False):
     elif kind == 'saved_item':
         ref = ev.get('ref') or ''
         item = await items.get(conn, ref, principal='person:' + person['key']) if proof.saved_ref(ref) else None
-        title = (item['title'] if item else None) or ev.get('title') or ref
+        if not item:
+            return ''
+        title = item['title'] or ref
         label = f'{ref} — {title}' if title != ref else ref
-        url = ev.get('url') or ''
+        url = evidence._first_item_url(item.get('links')) or ''
         label_html = (markdown.link(url, label)
                       if url and (safe_link(url) or markdown.safe_url(url)) else e(label))
-        created_at = ((item['source_at'] or item['created_at'])
-                      if item else evidence.parse_timestamp(ev.get('created_at')))
+        created_at = item['source_at'] or item['created_at']
         when = f' · {e(render.time(created_at, person))}' if created_at else ''
         detail = f'<div class="body prose"><p>Newer saved item: {label_html}{when}</p></div>'
-        if item and not board:
+        if not board:
             text = re.sub(r'\A\s*# [^\n]*\n?', '', item['body'])
             detail += prose(text)
     else:
@@ -158,9 +163,12 @@ async def looks_done_section(conn, row, person, csrf, stamp, *, board=False):
         detail = f'<div class="body prose"><p>Evidence: {link}</p></div>'
     actions = ''
     if person['id'] == row['owner_person_id']:
+        ev_key = str(ev.get('key') or '')
         actions = ('<div class="in">'
-                   + action_form(row['id'], csrf, stamp, action='done', label='Done', primary=True, board=board)
-                   + action_form(row['id'], csrf, stamp, action='still_open', label='Still open', primary=False, board=board)
+                   + action_form(row['id'], csrf, stamp, action='done', label='Done',
+                                 evidence_key=ev_key, primary=True, board=board)
+                   + action_form(row['id'], csrf, stamp, action='still_open', label='Still open',
+                                 evidence_key=ev_key, primary=False, board=board)
                    + '</div>')
     return '<section class="block looks-done"><h2>Looks done</h2>' + detail + actions + '</section>'
 
@@ -238,7 +246,9 @@ async def page(ctx, conn, row, person, token, *, message=''):
     owner = data['owner'] or {}
     mine = person['id'] == row['owner_person_id']
     csrf, stamp = signin.csrf(token), seen(row)
-    body = render.top(f"Request {row['id']}", person, csrf) + '<main>' + request_intro(row, data, person)
+    looks_done_html = await looks_done_section(conn, row, person, csrf, stamp)
+    body = (render.top(f"Request {row['id']}", person, csrf) + '<main>'
+            + request_intro(row, data, person, show_looks_done=bool(looks_done_html)))
     body += render.notice(message)
     if row['state'] == 'answered':
         if data['rule']:
@@ -253,7 +263,7 @@ async def page(ctx, conn, row, person, token, *, message=''):
         body += f'<p class="notice">Closed by {e(row["closed_by_agent"])}, evidence: {link}</p>'
     elif row['state'] != 'open':
         body += render.notice('This question is closed. No answer is needed.')
-    body += await looks_done_section(conn, row, person, csrf, stamp)
+    body += looks_done_html
     body += await request_blocks(ctx, conn, row, person)
     body += await request_proof(conn, row, person)
     details = [o for o in row['options'] if o.get('detail')]
@@ -297,8 +307,20 @@ async def route(ctx, request, ask_id, *, file_position=None):
             return html(await page(ctx, conn, row, person, token, message='This question is closed. No answer is needed.'))
         action = values.get('action')
         destination = f'/web/board#a{ask_id}' if values.get('from') == 'board' else f'/web/a/{ask_id}'
+        if action in {'done', 'still_open'}:
+            current_key = (
+                row['looks_done_evidence'].get('key')
+                if row.get('looks_done_at') and isinstance(row.get('looks_done_evidence'), dict)
+                else None
+            )
+            submitted_key = values.get('evidence_key', '')
+            if not current_key or not submitted_key or submitted_key != current_key:
+                return html(await page(ctx, conn, row, person, token,
+                                      message='The request changed after you opened the page. Read it again.'))
         if action == 'still_open':
-            await asks_ledger.dismiss_looks_done(conn, ask_id, person_id=person['id'])
+            await asks_ledger.dismiss_looks_done(
+                conn, ask_id, person_id=person['id'], expected_key=current_key
+            )
             await audit.write(conn, principal='person:' + person['key'], tool='ask_still_open', args={'id': ask_id},
                               decision='allow', reason='The person cleared the looks-done mark on the request page.',
                               target=f'ask {ask_id}')

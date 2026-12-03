@@ -236,24 +236,72 @@ async def cancel(
     )
 
 
-async def mark_looks_done(conn: Connection, ask_id: int, evidence: dict) -> dict | None:
+_UNSET = object()
+
+
+async def mark_looks_done(
+    conn: Connection,
+    ask_id: int,
+    evidence: dict,
+    *,
+    owner_person_id: int | None | object = _UNSET,
+    replace_key: str | None = None,
+) -> dict | None:
     """Mark an open no-lane ask as looking done unless this evidence key was dismissed."""
     key = evidence.get("key")
     if not key:
         raise ValueError("Evidence needs a stable key")
+    if owner_person_id is _UNSET:
+        return await one(
+            conn,
+            """UPDATE asks
+            SET looks_done_at=now(), looks_done_evidence=%s
+            WHERE id=%s AND state='open' AND lane_id IS NULL
+              AND (
+                looks_done_at IS NULL
+                OR (%s::text IS NOT NULL AND looks_done_evidence->>'key' = %s)
+              )
+              AND (expires_at IS NULL OR expires_at>now())
+              AND NOT (looks_done_dismissed @> jsonb_build_array(%s::text))
+            RETURNING *""",
+            (Jsonb(evidence), ask_id, replace_key, replace_key, key),
+        )
     return await one(
         conn,
         """UPDATE asks
         SET looks_done_at=now(), looks_done_evidence=%s
-        WHERE id=%s AND state='open' AND lane_id IS NULL AND looks_done_at IS NULL
+        WHERE id=%s AND state='open' AND lane_id IS NULL
+          AND owner_person_id IS NOT DISTINCT FROM %s
+          AND (
+            looks_done_at IS NULL
+            OR (%s::text IS NOT NULL AND looks_done_evidence->>'key' = %s)
+          )
           AND (expires_at IS NULL OR expires_at>now())
           AND NOT (looks_done_dismissed @> jsonb_build_array(%s::text))
         RETURNING *""",
-        (Jsonb(evidence), ask_id, key),
+        (Jsonb(evidence), ask_id, owner_person_id, replace_key, replace_key, key),
     )
 
 
-async def dismiss_looks_done(conn: Connection, ask_id: int, *, person_id: int) -> dict | None:
+async def clear_looks_done(
+    conn: Connection, ask_id: int, *, expected_key: str | None = None
+) -> dict | None:
+    """Clear a looks-done mark when its evidence source no longer qualifies."""
+    return await one(
+        conn,
+        """UPDATE asks
+        SET looks_done_at = NULL,
+            looks_done_evidence = NULL
+        WHERE id=%s AND state='open' AND looks_done_at IS NOT NULL
+          AND (%s::text IS NULL OR looks_done_evidence->>'key' = %s)
+        RETURNING *""",
+        (ask_id, expected_key, expected_key),
+    )
+
+
+async def dismiss_looks_done(
+    conn: Connection, ask_id: int, *, person_id: int, expected_key: str | None = None
+) -> dict | None:
     """Clear the looks-done mark and remember the dismissed evidence key for the owner."""
     return await one(
         conn,
@@ -268,8 +316,9 @@ async def dismiss_looks_done(conn: Connection, ask_id: int, *, person_id: int) -
             looks_done_at = NULL,
             looks_done_evidence = NULL
         WHERE id=%s AND owner_person_id=%s AND state='open'
+          AND (%s::text IS NULL OR (looks_done_at IS NOT NULL AND looks_done_evidence->>'key' = %s))
         RETURNING *""",
-        (ask_id, person_id),
+        (ask_id, person_id, expected_key, expected_key),
     )
 
 

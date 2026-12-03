@@ -1,12 +1,16 @@
 """No-lane ask completion evidence, 7-day reminder, and agent cancel with evidence."""
 
 import asyncio
+import logging
+import re
 from datetime import UTC, datetime, timedelta
+from html import unescape
 
 import httpx
 import pytest
 
-from illo.asks import actions, service
+from illo import asks as asks_pkg
+from illo.asks import actions, evidence, service
 from illo.db import all_rows, one
 from illo.ledger import ask_workflow as ledger
 from illo.ledger import asks, items, lanes, people
@@ -71,9 +75,16 @@ async def member(ctx, key: str) -> dict:
         return await people.get(conn, key)
 
 
-def click(row: dict, operation: str, **extra) -> dict:
+def click(row: dict, operation: str, *, value: str | None = None, **extra) -> dict:
+    ev = row.get("looks_done_evidence")
+    resolved_value = (
+        value
+        if value is not None
+        else (ev.get("key", "") if operation in {"done", "still_open"} and isinstance(ev, dict) else "")
+    )
     return {
         "action_id": f"ask:{row['id']}:{operation}",
+        "value": resolved_value,
         "channel": row["slack_channel"],
         "message_ts": row["slack_ts"],
         **extra,
@@ -88,6 +99,28 @@ def _block_action_ids(blocks: list[dict]) -> list[str]:
         for el in block.get("elements", [])
         if "action_id" in el
     ]
+
+
+def _block_buttons(blocks: list[dict]) -> dict[str, dict]:
+    return {
+        el["action_id"]: el
+        for block in blocks
+        if block.get("type") == "actions"
+        for el in block.get("elements", [])
+        if "action_id" in el
+    }
+
+
+def _latest_card_blocks(slack_client, ts: str) -> list[dict]:
+    updates = [c for c in slack_client.calls if c["method"] == "chat_update" and c.get("ts") == ts]
+    if updates:
+        return updates[-1]["blocks"]
+    return slack_client.messages[ts]["blocks"]
+
+
+def _evidence_key_field(response) -> str:
+    match = re.search(r'name="evidence_key" value="([^"]*)"', response.text)
+    return unescape(match.group(1)) if match else ""
 
 
 async def test_github_completed_issue_and_merged_pr_mark_looks_done(
@@ -145,6 +178,13 @@ async def test_github_completed_issue_and_merged_pr_mark_looks_done(
         },
     )
 
+    # 2-second service.tick must NOT run evidence detection itself (F9).
+    await service.tick(ctx)
+    assert (await read_ask(ctx, ask_issue["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, ask_pr["ask_id"]))["looks_done_at"] is None
+
+    # 60-second periodic evidence pass marks both; next tick refreshes Slack cards.
+    assert await evidence.check_done_evidence(ctx) == 2
     await service.tick(ctx)
 
     row_issue = await read_ask(ctx, ask_issue["ask_id"])
@@ -168,13 +208,14 @@ async def test_github_completed_issue_and_merged_pr_mark_looks_done(
         for c in ctx.github_client.calls
     )
 
-    # Slack cards show evidence link, close time, and Done / Still open buttons.
-    issue_post = slack_client.messages[row_issue["slack_ts"]]
-    issue_text = " ".join(b.get("text", {}).get("text", "") for b in issue_post["blocks"])
+    # Slack cards show evidence link, close time, and Done / Still open buttons bound to key.
+    issue_blocks = _latest_card_blocks(slack_client, row_issue["slack_ts"])
+    issue_text = " ".join(b.get("text", {}).get("text", "") for b in issue_blocks)
     assert "https://github.com/acme/widget/issues/42" in issue_text
     assert "2026-11-10 14:30 UTC" in issue_text
-    assert f"ask:{row_issue['id']}:done" in _block_action_ids(issue_post["blocks"])
-    assert f"ask:{row_issue['id']}:still_open" in _block_action_ids(issue_post["blocks"])
+    buttons = _block_buttons(issue_blocks)
+    assert buttons[f"ask:{row_issue['id']}:done"]["value"] == "github:acme/widget#42"
+    assert buttons[f"ask:{row_issue['id']}:still_open"]["value"] == "github:acme/widget#42"
 
     # Web ask page shows Looks done, evidence link, close time, and Done / Still open buttons.
     await login(ctx, browser.http, "ben")
@@ -184,6 +225,7 @@ async def test_github_completed_issue_and_merged_pr_mark_looks_done(
     assert "https://github.com/acme/widget/issues/42" in page.text
     assert 'name="action" value="done"' in page.text
     assert 'name="action" value="still_open"' in page.text
+    assert _evidence_key_field(page) == "github:acme/widget#42"
 
     # MCP ask_list and compact formatter surface the mark.
     listed = await agent.call("ask_list", {"state": "open", "owner": "ben"})
@@ -245,7 +287,7 @@ async def test_saved_item_reference_marks_looks_done_respecting_visibility(
 ):
     agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
     ada = await member(ctx, "ada")
-    t0 = datetime(2026, 11, 10, 10, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC) - timedelta(hours=1)
     async with ctx.pool.connection() as conn:
         await items.upsert(
             conn,
@@ -257,10 +299,12 @@ async def test_saved_item_reference_marks_looks_done_respecting_visibility(
             source_at=t0,
         )
     created = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:501"})
+    await evidence.check_done_evidence(ctx)
     await service.tick(ctx)
     assert (await read_ask(ctx, created["ask_id"]))["looks_done_at"] is None
 
-    # A newer PRIVATE saved item by another person must NOT be visible to Ben or mark the ask.
+    # A newer PRIVATE saved item by Ada (requester) is NOT visible to Ben (owner) -> no mark.
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
     async with ctx.pool.connection() as conn:
         await items.upsert(
             conn,
@@ -269,9 +313,9 @@ async def test_saved_item_reference_marks_looks_done_respecting_visibility(
             body="Follow-up to saved:501 — control done.",
             owner_person_id=ada["id"],
             visibility="private",
-            source_at=t0 + timedelta(minutes=10),
+            source_at=after_ask,
         )
-    await service.tick(ctx)
+    await evidence.check_done_evidence(ctx)
     assert (await read_ask(ctx, created["ask_id"]))["looks_done_at"] is None
 
     # A newer TEAM-VISIBLE saved item naming saved:501 marks the ask and links saved:503.
@@ -283,8 +327,9 @@ async def test_saved_item_reference_marks_looks_done_respecting_visibility(
             body="Source: saved:501. Verified all Acme controls as complete.",
             owner_person_id=ada["id"],
             visibility="team",
-            source_at=t0 + timedelta(minutes=15),
+            source_at=after_ask + timedelta(minutes=5),
         )
+    await evidence.check_done_evidence(ctx)
     await service.tick(ctx)
     row = await read_ask(ctx, created["ask_id"])
     assert row["state"] == "open"
@@ -331,6 +376,7 @@ async def test_done_button_closes_as_person_answer_with_evidence_and_board_decis
         "ask_create",
         {**ASK_BASE, "source_ref": "acme-slack:acme/widget#71"},
     )
+    await evidence.check_done_evidence(ctx)
     await service.tick(ctx)
     row_slack = await read_ask(ctx, ask_slack["ask_id"])
     assert row_slack["looks_done_at"] is not None
@@ -372,14 +418,17 @@ async def test_done_button_closes_as_person_answer_with_evidence_and_board_decis
         "ask_create",
         {**ASK_BASE, "source_ref": "acme-web:acme/widget#71"},
     )
+    await evidence.check_done_evidence(ctx)
     await service.tick(ctx)
     slack_client.calls.clear()
     await login(ctx, browser.http, "ben")
     page_resp = await browser.http.get(f"/web/a/{ask_web['ask_id']}")
     form = fields(page_resp)
+    ev_key = _evidence_key_field(page_resp)
+    assert ev_key == "github:acme/widget#71"
     post_resp = await browser.http.post(
         f"/web/a/{ask_web['ask_id']}/answer",
-        data={"csrf": form["csrf"], "seen": form["seen"], "action": "done"},
+        data={"csrf": form["csrf"], "seen": form["seen"], "action": "done", "evidence_key": ev_key},
     )
     assert post_resp.status_code == 303
     answered_web = await read_ask(ctx, ask_web["ask_id"])
@@ -397,7 +446,7 @@ async def test_still_open_dismisses_and_never_remarks_same_evidence(
     agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
     ada = await member(ctx, "ada")
     ben = await member(ctx, "ben")
-    t0 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC) - timedelta(hours=1)
     async with ctx.pool.connection() as conn:
         await items.upsert(
             conn,
@@ -408,6 +457,10 @@ async def test_still_open_dismisses_and_never_remarks_same_evidence(
             visibility="team",
             source_at=t0,
         )
+
+    ask_slack = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:601"})
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+    async with ctx.pool.connection() as conn:
         await items.upsert(
             conn,
             source_ref="saved:602",
@@ -415,10 +468,10 @@ async def test_still_open_dismisses_and_never_remarks_same_evidence(
             body="References saved:601.",
             owner_person_id=ada["id"],
             visibility="team",
-            source_at=t0 + timedelta(minutes=10),
+            source_at=after_ask,
         )
 
-    ask_slack = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:601"})
+    await evidence.check_done_evidence(ctx)
     await service.tick(ctx)
     row = await read_ask(ctx, ask_slack["ask_id"])
     assert row["looks_done_evidence"]["key"] == "saved:602"
@@ -431,8 +484,8 @@ async def test_still_open_dismisses_and_never_remarks_same_evidence(
     assert cleared["looks_done_evidence"] is None
     assert "saved:602" in cleared["looks_done_dismissed"]
 
-    # Subsequent ticks never re-mark with the dismissed key.
-    await service.tick(ctx)
+    # Subsequent checks never re-mark with the dismissed key.
+    await evidence.check_done_evidence(ctx)
     after_tick = await read_ask(ctx, row["id"])
     assert after_tick["looks_done_at"] is None
 
@@ -445,24 +498,32 @@ async def test_still_open_dismisses_and_never_remarks_same_evidence(
             body="Final report for saved:601.",
             owner_person_id=ada["id"],
             visibility="team",
-            source_at=t0 + timedelta(minutes=20),
+            source_at=after_ask + timedelta(minutes=10),
         )
-    await service.tick(ctx)
+    await evidence.check_done_evidence(ctx)
     marked_again = await read_ask(ctx, row["id"])
     assert marked_again["looks_done_evidence"]["key"] == "saved:603"
 
     await login(ctx, browser.http, "ben")
-    form = fields(await browser.http.get(f"/web/a/{row['id']}"))
+    page_resp = await browser.http.get(f"/web/a/{row['id']}")
+    form = fields(page_resp)
+    ev_key = _evidence_key_field(page_resp)
+    assert ev_key == "saved:603"
     resp = await browser.http.post(
         f"/web/a/{row['id']}/answer",
-        data={"csrf": form["csrf"], "seen": form["seen"], "action": "still_open"},
+        data={
+            "csrf": form["csrf"],
+            "seen": form["seen"],
+            "action": "still_open",
+            "evidence_key": ev_key,
+        },
     )
     assert resp.status_code == 303
     dismissed_again = await read_ask(ctx, row["id"])
     assert dismissed_again["looks_done_at"] is None
     assert set(dismissed_again["looks_done_dismissed"]) == {"saved:602", "saved:603"}
 
-    await service.tick(ctx)
+    await evidence.check_done_evidence(ctx)
     assert (await read_ask(ctx, row["id"]))["looks_done_at"] is None
 
 
@@ -473,7 +534,7 @@ async def test_seven_day_age_reminder_is_one_shot_and_buttons_work(
     ben = await member(ctx, "ben")
     ada = await member(ctx, "ada")
 
-    # 1. Eligible ask: no lane, no due_at, no evidence, 8 days old.
+    # 1. Eligible asks: no lane, no due_at, no evidence, 8 days old.
     eligible_done = await agent.call("ask_create", {**ASK_BASE, "source_ref": "age-done"})
     eligible_still = await agent.call("ask_create", {**ASK_BASE, "source_ref": "age-still"})
     eligible_cancel = await agent.call("ask_create", {**ASK_BASE, "source_ref": "age-cancel"})
@@ -541,19 +602,19 @@ async def test_seven_day_age_reminder_is_one_shot_and_buttons_work(
     ]
     assert len(reminder_posts) == 3
 
-    # Each eligible ask got exactly one reminder with Done, Still open, Cancel buttons.
+    # Each eligible ask got one reminder with dedicated age_* action IDs.
     for ask_id, op, expected_state in (
-        (eligible_done["ask_id"], "done", "answered"),
-        (eligible_still["ask_id"], "still_open", "open"),
-        (eligible_cancel["ask_id"], "cancel", "cancelled"),
+        (eligible_done["ask_id"], "age_done", "answered"),
+        (eligible_still["ask_id"], "age_still_open", "open"),
+        (eligible_cancel["ask_id"], "age_cancel", "cancelled"),
     ):
         row = await read_ask(ctx, ask_id)
         assert row["reminded_at"] is not None
         post = next(p for p in reminder_posts if p.get("thread_ts") == row["slack_ts"])
         assert _block_action_ids(post["blocks"]) == [
-            f"ask:{ask_id}:done",
-            f"ask:{ask_id}:still_open",
-            f"ask:{ask_id}:cancel",
+            f"ask:{ask_id}:age_done",
+            f"ask:{ask_id}:age_still_open",
+            f"ask:{ask_id}:age_cancel",
         ]
         # Click the button on the thread reply reminder itself.
         await actions.handle(
@@ -568,6 +629,12 @@ async def test_seven_day_age_reminder_is_one_shot_and_buttons_work(
         )
         updated = await read_ask(ctx, ask_id)
         assert updated["state"] == expected_state
+        if op == "age_done":
+            assert updated["answer_text"] == "Done"
+        if op == "age_cancel":
+            card_blocks = _latest_card_blocks(slack_client, row["slack_ts"])
+            card_text = " ".join(b.get("text", {}).get("text", "") for b in card_blocks)
+            assert "This question is closed. No answer is needed." in card_text
 
     # Ineligible asks were never reminded.
     for ask_id in (too_young["ask_id"], with_due["ask_id"], with_evidence["ask_id"], with_lane["id"]):
@@ -647,7 +714,7 @@ async def test_agent_cancel_with_evidence_url_shows_reason_and_notifies_once(
 async def test_no_false_closes(ctx, app, http):
     agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
     ada = await member(ctx, "ada")
-    t0 = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC) - timedelta(hours=1)
 
     async with ctx.pool.connection() as conn:
         # 1. Open issue
@@ -723,24 +790,6 @@ async def test_no_false_closes(ctx, app, http):
             visibility="team",
             source_at=t0,
         )
-        await items.upsert(
-            conn,
-            source_ref="saved:421",
-            title="Mentions saved:420 not 42",
-            body="Follow-up to saved:420 and unrelated work.",
-            owner_person_id=ada["id"],
-            visibility="team",
-            source_at=t0 + timedelta(minutes=10),
-        )
-        await items.upsert(
-            conn,
-            source_ref="saved:41",
-            title="Older note mentioning saved:42",
-            body="Precursor to saved:42.",
-            owner_person_id=ada["id"],
-            visibility="team",
-            source_at=t0 - timedelta(minutes=10),
-        )
 
     created_ids = []
     for ref in (
@@ -753,7 +802,28 @@ async def test_no_false_closes(ctx, app, http):
         created = await agent.call("ask_create", {**ASK_BASE, "source_ref": ref})
         created_ids.append(created["ask_id"])
 
-    await service.tick(ctx)
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:421",
+            title="Mentions saved:420 not 42",
+            body="Follow-up to saved:420 and unrelated work.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=after_ask,
+        )
+        await items.upsert(
+            conn,
+            source_ref="saved:41",
+            title="Older note mentioning saved:42",
+            body="Precursor to saved:42.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0 - timedelta(minutes=10),
+        )
+
+    await evidence.check_done_evidence(ctx)
 
     for ask_id in created_ids:
         row = await read_ask(ctx, ask_id)
@@ -763,3 +833,638 @@ async def test_no_false_closes(ctx, app, http):
 
     # Unconfigured repo never triggers a GitHub API fetch.
     assert not any(c.get("repo") == "other/repo" for c in ctx.github_client.calls)
+
+
+async def test_f1_label_mapped_done_null_reason_and_reopen_clears_mark(
+    ctx, app, http, slack_client
+):
+    """F1: open label-mapped done and null state_reason never mark; reopening clears an active mark."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    ctx.workspace.config.github.label_map = {"acme:done": "done"}
+
+    async with ctx.pool.connection() as conn:
+        # 1. Open issue whose label maps lane state to 'done'
+        lane_label = await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 201,
+                "title": "Open issue with done label",
+                "state": "open",
+                "html_url": "https://github.com/acme/widget/issues/201",
+                "labels": [{"name": "acme:done"}],
+                "assignees": [],
+            },
+            {"acme:done": "done"},
+        )
+        assert lane_label["state"] == "done"
+
+        # 2. Closed issue with state_reason=None
+        lane_null = await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 202,
+                "title": "Closed issue with null reason",
+                "state": "closed",
+                "state_reason": None,
+                "closed_at": "2026-11-10T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/issues/202",
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+        assert lane_null["state"] == "done"
+
+        # 3. Completed issue that will later reopen
+        await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 203,
+                "title": "Issue that reopens",
+                "state": "closed",
+                "state_reason": "completed",
+                "closed_at": "2026-11-10T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/issues/203",
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+
+    ask_label = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#201"})
+    ask_null = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#202"})
+    ask_reopen = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#203"})
+
+    await evidence.check_done_evidence(ctx)
+    await service.tick(ctx)
+
+    assert (await read_ask(ctx, ask_label["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, ask_null["ask_id"]))["looks_done_at"] is None
+
+    marked = await read_ask(ctx, ask_reopen["ask_id"])
+    assert marked["looks_done_at"] is not None
+    assert marked["looks_done_evidence"]["key"] == "github:acme/widget#203"
+    assert f"ask:{marked['id']}:done" in _block_action_ids(
+        slack_client.messages[marked["slack_ts"]]["blocks"]
+    )
+
+    # Reopen issue #203 and re-run evidence check + card tick.
+    async with ctx.pool.connection() as conn:
+        await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 203,
+                "title": "Issue that reopens",
+                "state": "open",
+                "state_reason": "reopened",
+                "closed_at": None,
+                "html_url": "https://github.com/acme/widget/issues/203",
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+
+    await evidence.check_done_evidence(ctx)
+    await service.tick(ctx)
+
+    cleared = await read_ask(ctx, ask_reopen["ask_id"])
+    assert cleared["state"] == "open"
+    assert cleared["looks_done_at"] is None
+    assert cleared["looks_done_evidence"] is None
+    assert cleared["looks_done_dismissed"] == []
+    card_actions = _block_action_ids(_latest_card_blocks(slack_client, cleared["slack_ts"]))
+    assert f"ask:{cleared['id']}:done" not in card_actions
+    assert f"ask:{cleared['id']}:still_open" not in card_actions
+
+
+async def test_f2_strict_github_url_and_token_boundaries_and_lane_item_type(ctx, app, http):
+    """F2: reject non-github hosts and trailing word chars; take kind/reason from lane item_type."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+
+    async with ctx.pool.connection() as conn:
+        await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 12,
+                "title": "Completed issue 12",
+                "state": "closed",
+                "state_reason": "completed",
+                "closed_at": "2026-11-10T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/issues/12",
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+        await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 13,
+                "title": "Merged PR 13",
+                "state": "closed",
+                "merged": True,
+                "merged_at": "2026-11-10T13:00:00Z",
+                "closed_at": "2026-11-10T13:00:00Z",
+                "html_url": "https://github.com/acme/widget/pull/13",
+                "pull_request": {"merged_at": "2026-11-10T13:00:00Z"},
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+
+    bad_host = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "proof": {"text": "See https://example.org/acme/widget#12 and https://evil-github.com/acme/widget/issues/12"},
+            "source_ref": "bad-host-ref",
+        },
+    )
+    bad_suffix = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "proof": {"text": "Refs acme/widget#12abc and widget#12xyz and /path/acme/widget#12"},
+            "source_ref": "acme/widget#12abc",
+        },
+    )
+    # Cross-kind URLs: /pull/12 points to issue #12; /issues/13 points to merged PR #13.
+    cross_issue = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "proof": {"text": "See https://github.com/acme/widget/pull/12"},
+            "source_ref": "cross-issue-12",
+        },
+    )
+    cross_pr = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "proof": {"text": "See https://github.com/acme/widget/issues/13"},
+            "source_ref": "cross-pr-13",
+        },
+    )
+
+    await evidence.check_done_evidence(ctx)
+
+    assert (await read_ask(ctx, bad_host["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, bad_suffix["ask_id"]))["looks_done_at"] is None
+
+    row_issue = await read_ask(ctx, cross_issue["ask_id"])
+    assert row_issue["looks_done_evidence"]["kind"] == "github_issue"
+    assert row_issue["looks_done_evidence"]["reason"] == "completed"
+    assert row_issue["looks_done_evidence"]["url"] == "https://github.com/acme/widget/issues/12"
+
+    row_pr = await read_ask(ctx, cross_pr["ask_id"])
+    assert row_pr["looks_done_evidence"]["kind"] == "github_pr"
+    assert row_pr["looks_done_evidence"]["reason"] == "merged"
+    assert row_pr["looks_done_evidence"]["url"] == "https://github.com/acme/widget/pull/13"
+
+
+async def test_f3_saved_item_time_bound_token_boundary_and_no_meta_match(ctx, app, http):
+    """F3: follow-up older than ask, saved:12abc, and mention only in meta do not mark."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    ada = await member(ctx, "ada")
+    t0 = datetime.now(UTC) - timedelta(hours=2)
+
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:312",
+            title="Original Acme spec",
+            body="Initial spec.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0,
+        )
+        # Follow-up newer than saved:312, but OLDER than the ask's created_at!
+        await items.upsert(
+            conn,
+            source_ref="saved:313",
+            title="Pre-ask follow-up",
+            body="Updates saved:312 before ask existed.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0 + timedelta(minutes=30),
+        )
+
+    created = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:312"})
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+
+    async with ctx.pool.connection() as conn:
+        # Newer item with trailing letters: saved:312abc
+        await items.upsert(
+            conn,
+            source_ref="saved:314",
+            title="Mentions saved:312abc",
+            body="See saved:312abc for details.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=after_ask,
+        )
+        # Newer item naming saved:312 ONLY inside unrelated meta
+        await items.upsert(
+            conn,
+            source_ref="saved:315",
+            title="Unrelated Acme note",
+            body="Nothing about that item here.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            meta={"correlation": {"note": "saved:312"}},
+            source_at=after_ask + timedelta(minutes=1),
+        )
+
+    await evidence.check_done_evidence(ctx)
+    assert (await read_ask(ctx, created["ask_id"]))["looks_done_at"] is None
+
+
+async def test_f4_private_saved_item_visibility_web_no_fallback_and_reassignment_guard(
+    ctx, app, http, browser
+):
+    """F4: owner-visible/requester-invisible item never marks; web has no cached fallback; reassign race guard."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    ada = await member(ctx, "ada")
+    ben = await member(ctx, "ben")
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:401",
+            title="Shared Acme brief",
+            body="Needs Ben's follow-up.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0,
+        )
+
+    created = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:401"})
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+
+    # Ben (owner) saves a PRIVATE item citing saved:401 -> visible to Ben, NOT visible to Ada (requester).
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:402",
+            title="Ben secret private notes",
+            body="Done with saved:401 (private draft).",
+            owner_person_id=ben["id"],
+            visibility="private",
+            links=[{"url": "https://acme.example/secret-doc"}],
+            source_at=after_ask,
+        )
+
+    await evidence.check_done_evidence(ctx)
+    row = await read_ask(ctx, created["ask_id"])
+    assert row["looks_done_at"] is None
+    assert row["looks_done_evidence"] is None
+
+    # Even if cached saved_item evidence existed in DB for a private item, web page shows nothing to requester.
+    async with ctx.pool.connection() as conn:
+        await asks.mark_looks_done(
+            conn,
+            created["ask_id"],
+            {
+                "key": "saved:402",
+                "kind": "saved_item",
+                "ref": "saved:402",
+                "title": "Ben secret private notes",
+                "url": "https://acme.example/secret-doc",
+            },
+            owner_person_id=ben["id"],
+        )
+
+    await login(ctx, browser.http, "ada")
+    ada_page = await browser.http.get(f"/web/a/{created['ask_id']}")
+    assert ada_page.status_code == 200
+    assert "Ben secret private notes" not in ada_page.text
+    assert "https://acme.example/secret-doc" not in ada_page.text
+    assert "saved:402" not in ada_page.text
+    assert "Looks done" not in ada_page.text
+
+    # Re-running evidence check clears that invalid private mark.
+    await evidence.check_done_evidence(ctx)
+    assert (await read_ask(ctx, created["ask_id"]))["looks_done_at"] is None
+
+    # Concurrent reassignment guard: mark_looks_done refuses to write if owner_person_id changed.
+    async with ctx.pool.connection() as conn:
+        await asks.reassign(conn, created["ask_id"], new_owner_id=ada["id"])
+        stale_write = await asks.mark_looks_done(
+            conn,
+            created["ask_id"],
+            {"key": "saved:402", "kind": "saved_item", "ref": "saved:402"},
+            owner_person_id=ben["id"],
+        )
+    assert stale_write is None
+    assert (await read_ask(ctx, created["ask_id"]))["looks_done_at"] is None
+
+
+async def test_f6_stale_evidence_clicks_ignored_and_refresh_card(
+    ctx, app, http, browser, slack_client
+):
+    """F6: delayed Done/Still open clicks for cleared evidence A do not affect evidence B."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    ada = await member(ctx, "ada")
+    ben = await member(ctx, "ben")
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:650",
+            title="Acme rollout check",
+            body="Original check.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0,
+        )
+
+    created = await agent.call("ask_create", {**ASK_BASE, "source_ref": "saved:650"})
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:651",
+            title="Evidence A",
+            body="Mentions saved:650.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=after_ask,
+        )
+
+    await evidence.check_done_evidence(ctx)
+    await service.tick(ctx)
+    row_a = await read_ask(ctx, created["ask_id"])
+    assert row_a["looks_done_evidence"]["key"] == "saved:651"
+
+    # Dismiss A -> ask is open with no evidence.
+    await actions.handle(ctx, ben, click(row_a, "still_open", value="saved:651"))
+    assert (await read_ask(ctx, row_a["id"]))["looks_done_at"] is None
+
+    # Delayed "Done" click for A when no evidence is active -> ignored, card refreshed.
+    slack_client.calls.clear()
+    await actions.handle(ctx, ben, click(row_a, "done", value="saved:651"))
+    still_open = await read_ask(ctx, row_a["id"])
+    assert still_open["state"] == "open"
+    assert any(c["method"] == "chat_update" for c in slack_client.calls)
+
+    # Now Evidence B marks the ask.
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:652",
+            title="Evidence B",
+            body="Final report for saved:650.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=after_ask + timedelta(minutes=5),
+        )
+    await evidence.check_done_evidence(ctx)
+    await service.tick(ctx)
+    row_b = await read_ask(ctx, row_a["id"])
+    assert row_b["looks_done_evidence"]["key"] == "saved:652"
+
+    # Delayed "Done" and "Still open" clicks for A do NOT answer with B or dismiss B.
+    slack_client.calls.clear()
+    await actions.handle(ctx, ben, click(row_b, "done", value="saved:651"))
+    await actions.handle(ctx, ben, click(row_b, "still_open", value="saved:651"))
+    after_stale = await read_ask(ctx, row_a["id"])
+    assert after_stale["state"] == "open"
+    assert after_stale["looks_done_evidence"]["key"] == "saved:652"
+    assert "saved:652" not in after_stale["looks_done_dismissed"]
+    assert any(c["method"] == "chat_update" for c in slack_client.calls)
+
+    # Web form with stale evidence_key is also rejected.
+    await login(ctx, browser.http, "ben")
+    page_resp = await browser.http.get(f"/web/a/{row_b['id']}")
+    form = fields(page_resp)
+    stale_web = await browser.http.post(
+        f"/web/a/{row_b['id']}/answer",
+        data={
+            "csrf": form["csrf"],
+            "seen": form["seen"],
+            "action": "done",
+            "evidence_key": "saved:651",
+        },
+    )
+    assert stale_web.status_code == 200
+    assert "changed after you opened the page" in stale_web.text
+    assert (await read_ask(ctx, row_b["id"]))["state"] == "open"
+
+
+async def test_f7_multi_owner_saved_source_ref_strips_matching_owner_suffix(ctx, app, http):
+    """F7: multi-owner asks strip :<owner_key> only when it matches the ask owner's key."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    ada = await member(ctx, "ada")
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:701",
+            title="Acme team checklist",
+            body="Checklist for both owners.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=t0,
+        )
+
+    multi_payload = {k: v for k, v in ASK_BASE.items() if k != "owner"}
+    created = await agent.call(
+        "ask_create",
+        {**multi_payload, "owners": ["ada", "ben"], "source_ref": "saved:701"},
+    )
+    assert created["count"] == 2
+    by_owner = {entry["owner"]: entry["ask_id"] for entry in created["asks"]}
+
+    # Also create a single-owner ask for Ben whose source_ref ends with ':ada' (wrong owner suffix).
+    other_agent = await AgentClient.create(app, http, person="ada", label="Acme bot 2")
+    wrong_suffix = await other_agent.call(
+        "ask_create",
+        {**ASK_BASE, "owner": "ben", "source_ref": "saved:701:ada"},
+    )
+    assert wrong_suffix["ask_id"] not in by_owner.values()
+
+    after_ask = datetime.now(UTC) + timedelta(minutes=1)
+    async with ctx.pool.connection() as conn:
+        await items.upsert(
+            conn,
+            source_ref="saved:702",
+            title="Acme team checklist completed",
+            body="Completed everything from saved:701.",
+            owner_person_id=ada["id"],
+            visibility="team",
+            source_at=after_ask,
+        )
+
+    await evidence.check_done_evidence(ctx)
+
+    for owner_key in ("ada", "ben"):
+        row = await read_ask(ctx, by_owner[owner_key])
+        assert row["source_ref"] == f"saved:701:{owner_key}"
+        assert row["looks_done_at"] is not None
+        assert row["looks_done_evidence"]["key"] == "saved:702"
+        assert row["looks_done_evidence"]["source_ref"] == "saved:701"
+
+    # Mismatched suffix ':ada' on Ben's ask must NOT strip or match.
+    wrong_row = await read_ask(ctx, wrong_suffix["ask_id"])
+    assert wrong_row["looks_done_at"] is None
+
+
+async def test_f9_huge_number_ignored_per_ask_isolation_and_schedule(
+    ctx, app, http, monkeypatch, caplog
+):
+    """F9: 4,301-digit numbers are ignored, one bad ask does not block others, and 60s schedule is registered."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+
+    async with ctx.pool.connection() as conn:
+        await github_ledger.sync_item(
+            conn,
+            "acme/widget",
+            {
+                "number": 88,
+                "title": "Healthy completed issue",
+                "state": "closed",
+                "state_reason": "completed",
+                "closed_at": "2026-11-10T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/issues/88",
+                "labels": [],
+                "assignees": [],
+            },
+            {},
+        )
+
+    huge_digits = "9" * 4301
+    ask_huge = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "question": "Huge number secret-question-phrase?",
+            "proof": {
+                "text": f"See acme/widget#{huge_digits} and https://github.com/acme/widget/issues/{huge_digits} and acme/widget#1000000001",
+                "repo": "acme/widget",
+                "issue": huge_digits,
+            },
+            "source_ref": f"saved:{huge_digits}",
+        },
+    )
+    ask_bad = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "question": "Unique sensitive ask content should never be logged",
+            "source_ref": "acme-bad-ask",
+        },
+    )
+    ask_good = await agent.call(
+        "ask_create",
+        {
+            **ASK_BASE,
+            "source_ref": "acme/widget#88",
+        },
+    )
+
+    # Inject a failure for ask_bad only and ensure ask_good still gets marked without logging ask content.
+    real_check = evidence._check_one_ask
+
+    async def flaky_check(c, ask, refs, lanes_map, budget):
+        if ask["id"] == ask_bad["ask_id"]:
+            raise RuntimeError("boom on bad ask")
+        return await real_check(c, ask, refs, lanes_map, budget)
+
+    monkeypatch.setattr(evidence, "_check_one_ask", flaky_check)
+
+    with caplog.at_level(logging.ERROR, logger="illo.asks.evidence"):
+        marked = await evidence.check_done_evidence(ctx)
+
+    assert marked == 1
+    assert (await read_ask(ctx, ask_huge["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, ask_bad["ask_id"]))["looks_done_at"] is None
+    good_row = await read_ask(ctx, ask_good["ask_id"])
+    assert good_row["looks_done_at"] is not None
+    assert good_row["looks_done_evidence"]["key"] == "github:acme/widget#88"
+
+    # Logged error must reference only the ask id, never ask content.
+    assert any(str(ask_bad["ask_id"]) in rec.getMessage() for rec in caplog.records)
+    assert not any("Unique sensitive ask content" in rec.getMessage() for rec in caplog.records)
+
+    # Verify asks.setup registers the 60-second evidence check job next to the 2-second check_asks job.
+    scheduled: list[tuple[float, str]] = []
+
+    class FakeRegistry:
+        def register(self, *_args, **_kwargs):
+            pass
+
+        def register_claim(self, *_args, **_kwargs):
+            pass
+
+    class FakeCtx:
+        slack_actions = FakeRegistry()
+        gateway = FakeRegistry()
+
+        def every(self, seconds, fn):
+            scheduled.append((seconds, fn.__name__))
+
+    await asks_pkg.setup(FakeCtx())
+    assert (2, "check_asks") in scheduled
+    assert (60, "check_evidence") in scheduled
+
+
+async def test_f9_remote_fetch_cap_and_timeout(ctx, app, http, monkeypatch):
+    """F9: remote GitHub fetches are capped per pass and timed out cleanly."""
+    agent = await AgentClient.create(app, http, person="ada", label="Acme bot")
+    monkeypatch.setattr(evidence, "_MAX_REMOTE_FETCHES_PER_PASS", 2)
+    monkeypatch.setattr(evidence, "_REMOTE_FETCH_TIMEOUT_SECONDS", 0.05)
+
+    for num in (901, 902, 903):
+        ctx.github_client.issues.append(
+            {
+                "repo": "acme/widget",
+                "number": num,
+                "title": f"Acme remote issue {num}",
+                "state": "closed",
+                "state_reason": "completed",
+                "closed_at": "2026-11-10T12:00:00Z",
+                "html_url": f"https://github.com/acme/widget/issues/{num}",
+                "labels": [],
+                "assignees": [],
+            }
+        )
+
+    ask_slow = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#900"})
+    ask_1 = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#901"})
+    ask_2 = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#902"})
+    ask_3 = await agent.call("ask_create", {**ASK_BASE, "source_ref": "acme/widget#903"})
+
+    real_get_issue = ctx.github_client.get_issue
+
+    async def slow_on_900(repo, number):
+        if number == 900:
+            await asyncio.sleep(5)
+        return await real_get_issue(repo, number)
+
+    monkeypatch.setattr(ctx.github_client, "get_issue", slow_on_900)
+
+    # Budget is 2: #900 times out (1), #901 fetches & marks (2), #902 and #903 wait for next pass.
+    marked = await evidence.check_done_evidence(ctx)
+    assert marked == 1
+    assert (await read_ask(ctx, ask_slow["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, ask_1["ask_id"]))["looks_done_at"] is not None
+    assert (await read_ask(ctx, ask_2["ask_id"]))["looks_done_at"] is None
+    assert (await read_ask(ctx, ask_3["ask_id"]))["looks_done_at"] is None
+
+    # Second pass: #900 is in miss cache (does not burn budget), so #902 and #903 both get fetched & marked.
+    marked_second = await evidence.check_done_evidence(ctx)
+    assert marked_second == 2
+    assert (await read_ask(ctx, ask_2["ask_id"]))["looks_done_at"] is not None
+    assert (await read_ask(ctx, ask_3["ask_id"]))["looks_done_at"] is not None
+

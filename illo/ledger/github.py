@@ -37,12 +37,27 @@ async def sync_item(conn: Connection, repo: str, item: dict, label_map: dict[str
     if last_line:
         summary += "\n" + last_line
     author_login = (item.get("user") or {}).get("login") if isinstance(item.get("user"), dict) else None
-    is_pr = item.get("pull_request") is not None or "merged" in item or "merged_at" in item
+    pr_info = item.get("pull_request")
+    is_pr = pr_info is not None or "merged" in item or "merged_at" in item
+    is_closed = item.get("state") == "closed"
+    closed_reason = item.get("state_reason") if is_closed and not is_pr else None
+    merged = bool(
+        is_pr
+        and is_closed
+        and (
+            item.get("merged")
+            or item.get("merged_at")
+            or (isinstance(pr_info, dict) and pr_info.get("merged_at"))
+        )
+    )
     default_kind = "pull" if is_pr else "issues"
     links = [
         {
             "url": item.get("html_url", f"https://github.com/{repo}/{default_kind}/{item['number']}"),
             "kind": "github",
+            "item_type": "pull" if is_pr else "issue",
+            "closed_reason": closed_reason,
+            "merged": merged,
             **({"author_login": author_login} if author_login else {}),
         }
     ]

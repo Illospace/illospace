@@ -228,15 +228,15 @@ async def stale_no_lane_asks(conn: Connection):
 
 
 async def open_no_lane_asks(conn: Connection):
-    """Open asks with no lane that are eligible for done-evidence checks."""
+    """Open asks with no lane that are eligible for done-evidence checks and re-verification."""
     return await all_rows(
         conn,
-        """SELECT a.*, p.key AS owner_key
+        """SELECT a.*, p.key AS owner_key, req.key AS requester_key
         FROM asks a
         LEFT JOIN people p ON p.id=a.owner_person_id AND p.active
+        LEFT JOIN people req ON req.id=a.requester_person_id AND req.active
         WHERE a.state='open'
           AND a.lane_id IS NULL
-          AND a.looks_done_at IS NULL
           AND (a.expires_at IS NULL OR a.expires_at > now())
         ORDER BY a.id""",
     )

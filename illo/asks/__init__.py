@@ -6,7 +6,7 @@ __all__ = ["open_asks_summary"]
 
 
 async def setup(ctx):
-    from illo.asks import actions, drafts, relay, service
+    from illo.asks import actions, drafts, evidence, relay, service
 
     ctx.slack_actions.register("ask:", actions.handle)
     ctx.slack_actions.register("draft:", drafts.handle)
@@ -19,4 +19,8 @@ async def setup(ctx):
         await drafts.tick(ctx)
         await relay.tick(ctx)
 
+    async def check_evidence():
+        await evidence.check_done_evidence(ctx)
+
     ctx.every(2, check_asks)
+    ctx.every(60, check_evidence)

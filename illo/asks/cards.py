@@ -20,15 +20,19 @@ def section(text: str) -> dict:
     return {"type": "section", "text": {"type": "mrkdwn", "text": text[:3000] or " "}}
 
 
-def button(label: str, action: str, primary: bool = False, *, limit=30) -> dict:
-    value = {
+def button(
+    label: str, action: str, primary: bool = False, *, limit=30, value: str | None = None
+) -> dict:
+    item = {
         "type": "button",
         "text": {"type": "plain_text", "text": label[:limit]},
         "action_id": action,
     }
+    if value is not None:
+        item["value"] = value
     if primary:
-        value["style"] = "primary"
-    return value
+        item["style"] = "primary"
+    return item
 
 
 def digest(blocks: list[dict]) -> str:
@@ -142,9 +146,9 @@ def age_reminder_blocks(ask_id: int, text: str) -> list[dict]:
         {
             "type": "actions",
             "elements": [
-                button("Done", f"ask:{ask_id}:done", True),
-                button("Still open", f"ask:{ask_id}:still_open"),
-                button("Cancel", f"ask:{ask_id}:cancel"),
+                button("Done", f"ask:{ask_id}:age_done", True),
+                button("Still open", f"ask:{ask_id}:age_still_open"),
+                button("Cancel", f"ask:{ask_id}:age_cancel"),
             ],
         },
     ]
@@ -188,13 +192,14 @@ def ask_card(ask: dict, now: datetime | None = None) -> list[dict]:
                 blocks.append(section(links))
     if ask["state"] == "open":
         if ask.get("looks_done_at") and isinstance(ask.get("looks_done_evidence"), dict):
+            ev_key = str(ask["looks_done_evidence"].get("key") or "")
             blocks.append(section(looks_done_text(ask["looks_done_evidence"])))
             blocks.append(
                 {
                     "type": "actions",
                     "elements": [
-                        button("Done", f"ask:{ask['id']}:done", True),
-                        button("Still open", f"ask:{ask['id']}:still_open"),
+                        button("Done", f"ask:{ask['id']}:done", True, value=ev_key),
+                        button("Still open", f"ask:{ask['id']}:still_open", value=ev_key),
                     ],
                 }
             )

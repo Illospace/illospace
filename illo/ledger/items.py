@@ -108,7 +108,7 @@ async def referencing_saved(
     """Find newer saved items visible to `principal` that name `target_ref` as a source."""
     import re
 
-    pattern = rf"(^|[^A-Za-z0-9_:])({re.escape(target_ref)})($|[^0-9])"
+    pattern = rf"(^|[^A-Za-z0-9_:])({re.escape(target_ref)})($|[^A-Za-z0-9_])"
     return await all_rows(
         conn,
         """
@@ -128,7 +128,7 @@ async def referencing_saved(
               AND i.id > %s
             )
           )
-          AND (i.title ~* %s OR i.body ~* %s OR i.meta::text ~* %s OR i.links::text ~* %s)
+          AND (i.title ~* %s OR i.body ~* %s OR i.links::text ~* %s)
         ORDER BY COALESCE(i.source_at, i.created_at) DESC, i.id DESC
         LIMIT %s
         """,
@@ -140,7 +140,6 @@ async def referencing_saved(
             after_id,
             after_at,
             after_id,
-            pattern,
             pattern,
             pattern,
             pattern,

@@ -63,11 +63,12 @@ async def handle(ctx, person, action):
     notice = None
     reminder_reply_update = None
     scout_finding = None
+    stale_evidence = False
     async with ctx.pool.connection() as conn:
         ask = await board.lock_for_ask(conn, ask_id)
         allowed_dm = (
             in_card_or_reminder_dm(person, action, ask)
-            if operation in {"done", "still_open", "cancel"}
+            if operation in {"age_done", "age_still_open", "age_cancel"}
             else in_card_dm(person, action, ask)
         )
         if not ask or not allowed_dm:
@@ -77,8 +78,39 @@ async def handle(ctx, person, action):
             notice = "This question is closed. No answer is needed."
             if from_reminder:
                 reminder_reply_update = notice
-        elif operation == "done":
-            done_text = evidence.done_answer_text(ask)
+        elif operation in {"done", "still_open"}:
+            current_key = (
+                ask["looks_done_evidence"].get("key")
+                if ask.get("looks_done_at") and isinstance(ask.get("looks_done_evidence"), dict)
+                else None
+            )
+            clicked_key = action.get("value") or ""
+            if not current_key or not clicked_key or clicked_key != current_key:
+                stale_evidence = True
+            elif operation == "done":
+                done_text = evidence.done_answer_text(ask)
+                try:
+                    async with conn.transaction():
+                        answered = await answer(
+                            conn,
+                            ask_id,
+                            person["id"],
+                            option=None,
+                            text=done_text,
+                            workspace=ctx.workspace,
+                        )
+                except board.BoardError as exc:
+                    answered = None
+                    notice = str(exc)
+                else:
+                    if not answered:
+                        return
+                    scout_finding = answered.get("scout_task_finding")
+            else:
+                await asks.dismiss_looks_done(
+                    conn, ask_id, person_id=person["id"], expected_key=current_key
+                )
+        elif operation == "age_done":
             try:
                 async with conn.transaction():
                     answered = await answer(
@@ -86,7 +118,7 @@ async def handle(ctx, person, action):
                         ask_id,
                         person["id"],
                         option=None,
-                        text=done_text,
+                        text="Done",
                         workspace=ctx.workspace,
                     )
             except board.BoardError as exc:
@@ -98,11 +130,10 @@ async def handle(ctx, person, action):
                 scout_finding = answered.get("scout_task_finding")
                 if from_reminder:
                     reminder_reply_update = "Marked as done."
-        elif operation == "still_open":
-            await asks.dismiss_looks_done(conn, ask_id, person_id=person["id"])
+        elif operation == "age_still_open":
             if from_reminder:
                 reminder_reply_update = "Kept open."
-        elif operation == "cancel":
+        elif operation == "age_cancel":
             async with conn.transaction():
                 cancelled = await asks.cancel(conn, ask_id)
                 if cancelled:
@@ -172,7 +203,10 @@ async def handle(ctx, person, action):
             pass
     elif notice:
         await thread_notice(ctx, ask, notice)
-    await refresh_ask(ctx, ask_id)
+    if stale_evidence:
+        await refresh_ask(ctx, ask_id, force=True)
+    else:
+        await refresh_ask(ctx, ask_id)
     if scout_finding:
         from illo.deep import findings
 
