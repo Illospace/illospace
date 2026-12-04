@@ -426,7 +426,9 @@ def _receipt(row):
 
 
 async def _replay(conn, reader, source_ref, request_hash):
-    row = await one(conn, f"""SELECT p.id,p.thread_id,p.ask_id,p.request_hash,({VISIBLE}) AS visible
+    row = await one(conn, f"""SELECT p.id,p.thread_id,p.ask_id,p.kind,p.request_hash,
+            (SELECT d.ask_id FROM board_posts d WHERE d.id=p.reply_to_post_id) AS replied_ask_id,
+            ({VISIBLE}) AS visible
         FROM board_posts p JOIN board_threads b ON b.id=p.thread_id
         WHERE p.token_id=%(token_id)s AND p.source_ref=%(source_ref)s""",
         {**reader.params(), "token_id": reader.token_id, "source_ref": source_ref})
@@ -436,6 +438,13 @@ async def _replay(conn, reader, source_ref, request_hash):
         raise ValueError(NOT_FOUND)
     if row["request_hash"] != request_hash:
         raise ValueError("This source_ref belongs to a different request.")
+    if row["kind"] == "decision" and row["replied_ask_id"] is not None:
+        return {
+            "thread_id": row["thread_id"],
+            "post_id": row["id"],
+            "ask_id": row["replied_ask_id"],
+            "ask_answered": True,
+        }
     return _receipt(row)
 
 

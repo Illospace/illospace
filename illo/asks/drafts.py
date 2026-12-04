@@ -447,6 +447,7 @@ async def claim_outside_assign(ctx, event, authority) -> str | None:
 
     # Fallback path: expired/rejected draft or explicit assignee override by owner on a private repo.
     from illo.connectors.github_tasks import assigned as task_assigned
+    from illo.connectors.github_tasks import capture as task_capture
     from illo.tools.github import repository
 
     try:
@@ -458,10 +459,12 @@ async def claim_outside_assign(ctx, event, authority) -> str | None:
         return f"<{cards.escape(issue_url)}|{cards.escape(label)}> is in a public repository. Approve assignment from your DM card."
 
     try:
-        await ctx.github_client.assign_issue(canonical_repo, number, [desired])
+        assigned_issue = await ctx.github_client.assign_issue(canonical_repo, number, [desired])
     except Exception:
         return f"I could not assign <{cards.escape(issue_url)}|{cards.escape(label)}> on GitHub. Check GitHub access or assign it directly."
 
+    task_id = None
+    created_task = False
     async with ctx.pool.connection() as conn:
         await audit.write(
             conn,
@@ -472,13 +475,33 @@ async def claim_outside_assign(ctx, event, authority) -> str | None:
             reason="Assigned via thread assign command",
             target=f"draft {draft['id']}",
         )
+        canonical_url = f"https://github.com/{canonical_repo}/issues/{number}"
         mapping = await one(
             conn,
             "SELECT task_id FROM task_tickets WHERE url=%s",
-            (f"https://github.com/{canonical_repo}/issues/{number}",),
+            (canonical_url,),
         )
         if mapping:
-            await task_assigned(ctx, conn, mapping["task_id"], desired)
+            task_id = mapping["task_id"]
+            await task_assigned(ctx, conn, task_id, desired)
+        elif ctx.workspace.config.github.task_list:
+            orig_event = None
+            if notice.get("run_id"):
+                orig_event = await one(
+                    conn,
+                    "SELECT e.* FROM runs r JOIN events e ON e.id=r.event_id WHERE r.id=%s",
+                    (notice["run_id"],),
+                )
+            if orig_event is None and run.get("event_id"):
+                orig_event = await one(conn, "SELECT * FROM events WHERE id=%s", (run["event_id"],))
+            gh_issue = draft["content"].get("github_issue") or {}
+            issue_info = {
+                "html_url": canonical_url,
+                "title": gh_issue.get("title") or (assigned_issue or {}).get("title") or label,
+                "assignees": [{"login": desired}],
+            }
+            task_id = await task_capture(ctx, conn, canonical_repo, issue_info, desired, orig_event)
+            created_task = bool(task_id)
         locked = await ledger.lock_draft(conn, draft["id"])
         if locked:
             content = dict(locked["content"])
@@ -489,5 +512,9 @@ async def claim_outside_assign(ctx, event, authority) -> str | None:
             )
             locked = await ledger.lock_draft(conn, draft["id"])
             await sync_card(ctx, conn, locked)
-    task_note = f" Task #{mapping['task_id']} updated." if mapping else ""
+    task_note = (
+        f" Task #{task_id} {'created' if created_task else 'updated'}."
+        if task_id
+        else ""
+    )
     return f"Assigned <{cards.escape(issue_url)}|{cards.escape(label)}> to `{cards.escape(desired)}`.{task_note}"

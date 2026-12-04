@@ -244,6 +244,13 @@ async def cancel(ctx, args: dict) -> dict:
     await ctx.conn.commit()
     if changed and evidence_url:
         await asks_service.notify_agent_cancel(ctx.app, ctx.conn, row, agent_label, evidence_url)
+    elif changed and row.get("slack_ts") and ctx.app.slack_client:
+        try:
+            async with ctx.conn.transaction():
+                await asks_service.sync_card(ctx.app, ctx.conn, row, force=True)
+            await ctx.conn.commit()
+        except Exception:
+            pass
     result = {"ask_id": row["id"], "state": row["state"]}
     if row.get("closed_by_agent"):
         result["closed_by_agent"] = row["closed_by_agent"]
@@ -268,25 +275,32 @@ def _delegation_info(workspace, token: dict) -> tuple[dict, str]:
     return info, label
 
 
-async def _check_not_self_answer(conn, ask: dict, token: dict) -> None:
+async def _self_answer_reason(conn, ask: dict, token: dict) -> str | None:
     if ask.get("requester_token_id") == token["id"]:
-        raise Refusal("An agent cannot answer an ask that it created itself.")
+        return "An agent cannot answer an ask that it created itself."
     agent_key = token.get("agent_key")
     if not agent_key:
-        return
+        return None
     if ask.get("requester_token_id"):
         req_token = await one(
             conn, "SELECT agent_key FROM tokens WHERE id=%s", (ask["requester_token_id"],)
         )
         if req_token and req_token["agent_key"] == agent_key:
-            raise Refusal("An agent cannot answer an ask created by the same agent.")
+            return "An agent cannot answer an ask created by the same agent."
     same_actor = await one(
         conn,
         "SELECT 1 FROM board_posts WHERE ask_id=%s AND actor=%s LIMIT 1",
         (ask["id"], f"agent:{agent_key}"),
     )
     if same_actor:
-        raise Refusal("An agent cannot answer an ask created by the same agent.")
+        return "An agent cannot answer an ask created by the same agent."
+    return None
+
+
+async def _check_not_self_answer(conn, ask: dict, token: dict) -> None:
+    reason = await _self_answer_reason(conn, ask, token)
+    if reason:
+        raise Refusal(reason)
 
 
 async def answer_ask(ctx, args: dict) -> dict:

@@ -180,12 +180,12 @@ After two silent restarts, the reviewer gets the facts and must decide.
 
 ## Alert tickets in the list
 
-Set `github.task_list: bugs` to put filed alert tickets in that list.
+Set `github.task_list: bugs` to put assigned alert tickets in that list.
 A trusted monitor's assignment selects the first agent with a matching `github_issue.assignee`.
 Illo records "The ticket is assigned." without another wake.
-An owner-card ticket has no holder and waits for the default owner.
-The approved assignment then sets the matching agent holder without another wake.
-The tool result includes `task_id`. The reply names that ID.
+An owner-card ticket stays as a pending assignment draft without creating an unassigned task.
+Once the owner approves the assignment (via DM card, channel button, or `@Illo assign`), Illo creates the task and sets the matching holder without another wake.
+The tool result includes `task_id` when a task is created or updated. The reply names that ID.
 A unique ticket mapping prevents a second task for the same URL.
 
 A collector run can link to a task through a ticket URL or an explicit task ID.

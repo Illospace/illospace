@@ -257,13 +257,23 @@ async def test_owner_card_assignment_sets_holder(app, ctx, fake_brain, github_cl
     from illo.ledger import kv
 
     result = await alert(app, fake_brain)
-    current = await get(ctx, result["task_id"])
-    assert current["holder"] is None and current["waits_for"] == "person:ada"
+    assert result["assignment"] == "waits_for_owner"
+    assert "task_id" not in result
     async with ctx.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM tasks"))["n"] == 0
         card = await one(conn, "SELECT * FROM drafts WHERE kind='github_assign_issue'")
         ada = await people.get(conn, "ada")
+    # Leaving an unassigned alert draft unapproved must not create orphan No-holder reminders.
+    await release.tick(ctx, datetime.now(UTC) + timedelta(hours=25))
+    async with ctx.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM tasks"))["n"] == 0
     await drafts.handle(ctx, ada, {"action_id": f"draft:{card['id']}:approve", "channel": card["slack_channel"], "message_ts": card["slack_ts"]})
-    assert (await get(ctx, current["id"]))["holder"] == "agent:build"
+    async with ctx.pool.connection() as conn:
+        mapping = await one(conn, "SELECT task_id FROM task_tickets WHERE url=%s", (result["issue"]["html_url"],))
+    assert mapping is not None
+    current = await get(ctx, mapping["task_id"])
+    assert current["holder"] == "agent:build"
+    assert current["brief"] == "Filed from slack in #alerts."
     await wake.tick(ctx)
     assert len([c for c in github_client.calls if c["method"] == "assign_issue"]) == 1
     async with ctx.pool.connection() as conn:
