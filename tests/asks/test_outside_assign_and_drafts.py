@@ -215,9 +215,12 @@ async def test_assign_claim_handles_expired_draft_only_for_private_repos(
     app, fake_brain, github_client, is_private
 ):
     ctx = app.state.ctx
-    await alert(app, fake_brain, n=9)
+    ctx.workspace.config.github.task_list = "bugs"
+    result = await alert(app, fake_brain, n=9)
+    assert "task_id" not in result
     thread_ts = "1700000009.1"
     async with ctx.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM tasks"))["n"] == 0
         await conn.execute(
             "UPDATE drafts SET state='expired', created_at=now()-interval '25 hours'"
         )
@@ -240,40 +243,30 @@ async def test_assign_claim_handles_expired_draft_only_for_private_repos(
     if is_private:
         assert len(assigned) == 1 and assigned[0]["assignees"] == ["acme-ben-example"]
         assert "Assigned" in res["text"] and "`acme-ben-example`" in res["text"]
+        assert "created." in res["text"]
+        async with ctx.pool.connection() as conn:
+            task_row = await one(conn, "SELECT holder FROM tasks LIMIT 1")
+        assert task_row["holder"] == "person:ben"
     else:
         assert not assigned
         assert "public repository" in res["text"]
+        async with ctx.pool.connection() as conn:
+            assert (await one(conn, "SELECT count(*) AS n FROM tasks"))["n"] == 0
 
 
 async def test_pending_drafts_visible_in_task_get_and_digest_snapshot(
     app, rpc, fake_brain, github_client
 ):
+    from illo.ledger import tasks as tasks_ledger
+
     ctx = app.state.ctx
     ctx.workspace.config.github.task_list = "bugs"
     result = await alert(app, fake_brain, n=12)
-    task_id = result["task_id"]
-    assert task_id
-
-    # Even a tainted run calling task_get sees the pending outside-ticket assignment draft.
+    assert "task_id" not in result
     async with ctx.pool.connection() as conn:
-        tainted_run = await runs.create(
-            conn,
-            principal="team",
-            person_id=None,
-            profile="tainted",
-            tainted=True,
-            provider="fake",
-            tool_limit=12,
-            model="fake",
-        )
-        tainted_token = await runs.mint_token(conn, tainted_run["id"], 60)
-    resp = await rpc(tainted_token, "tools/call", {"name": "task_get", "arguments": {"id": task_id}})
-    task_view = read_result(resp.json()["result"])["result"]
-    assert len(task_view["pending_drafts"]) == 1
-    assert task_view["pending_drafts"][0]["assignee"] == "acme-ada-example"
-    assert task_view["pending_drafts"][0]["approver"] == "Ada"
+        assert (await one(conn, "SELECT count(*) AS n FROM tasks"))["n"] == 0
 
-    # Digest snapshot includes the pending draft for the approver, and fallback_text renders it.
+    # Digest snapshot includes the pending draft for the approver even with no orphan task.
     now = datetime.now(UTC)
     async with ctx.pool.connection() as conn:
         ada = await people.get(conn, "ada")
@@ -288,6 +281,33 @@ async def test_pending_drafts_visible_in_task_get_and_digest_snapshot(
     async with ctx.pool.connection() as conn:
         expired_snap = await build_digest_snapshot(conn, ada, now + timedelta(hours=25), ctx.workspace)
     assert not expired_snap["pending_drafts"]
+
+    # When a task links the ticket, even a tainted run calling task_get sees the pending draft.
+    async with ctx.pool.connection() as conn:
+        linked = await tasks_ledger.create(
+            conn,
+            workspace=ctx.workspace,
+            viewer=tasks_ledger.Viewer("ada", "person:ada", team=True, human=True),
+            list_key="bugs",
+            title="Track export failure",
+            links=[{"kind": "ticket", "url": result["issue"]["html_url"]}],
+        )
+        tainted_run = await runs.create(
+            conn,
+            principal="team",
+            person_id=None,
+            profile="tainted",
+            tainted=True,
+            provider="fake",
+            tool_limit=12,
+            model="fake",
+        )
+        tainted_token = await runs.mint_token(conn, tainted_run["id"], 60)
+    resp = await rpc(tainted_token, "tools/call", {"name": "task_get", "arguments": {"id": linked["id"]}})
+    task_view = read_result(resp.json()["result"])["result"]
+    assert len(task_view["pending_drafts"]) == 1
+    assert task_view["pending_drafts"][0]["assignee"] == "acme-ada-example"
+    assert task_view["pending_drafts"][0]["approver"] == "Ada"
 
     rendered = fallback_text({
         "name": "Ada",

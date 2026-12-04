@@ -143,7 +143,7 @@ async def notify_agent_cancel(
                 thread_ts=cancelled["slack_ts"],
                 client_msg_id=message_id("ask_agent_cancel", cancelled["id"]),
             )
-        else:
+        elif not await asks.is_board_ask(conn, cancelled):
             person = await one(conn, "SELECT * FROM people WHERE id=%s", (cancelled["owner_person_id"],))
             await post_dm(ctx, person, notice, None, "ask_agent_cancel", cancelled["id"])
     except Exception:

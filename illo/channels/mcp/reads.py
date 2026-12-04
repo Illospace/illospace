@@ -112,7 +112,7 @@ def capabilities(ctx) -> dict:
                 "Illo watches configured Slack channels (coordinator mode triages bot alerts and forms). "
                 "Tainted alert runs see team rules (rules/) and team workflow lists (lists/), can search and file "
                 "GitHub issues, auto-assign trusted triage.auto_assign.slack_bots to default_owner (others get an owner Assign card), "
-                "and mirror issues into github.task_list when configured."
+                "and mirror assigned issues into github.task_list when configured."
             ),
             "teaching_memory": (
                 "A personal agent can teach Illo lasting team facts (note_save), workflow lists (list_save), "

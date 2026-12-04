@@ -232,7 +232,7 @@ async def create_issue(ctx: ToolContext, args: dict) -> dict:
                        and ctx.app.workspace.config.slack.channel(
                            payload.get("channel_id") or "unknown").mode == "coordinator")
         is_alert = ctx.run["tainted"] or coordinator or (event and event["channel"] == "signals")
-        task_id = await capture(ctx.app, ctx.conn, repo, issue, login, event) if is_alert else None
+        task_id = await capture(ctx.app, ctx.conn, repo, issue, login, event) if (is_alert and login) else None
         if task_id:
             result["task_id"] = task_id
         if not login:
@@ -244,14 +244,45 @@ async def assign_issue(ctx: ToolContext, args: dict) -> dict:
     login = await validate_assignee(ctx, args["assignee"])
     repo = repository(ctx.app, args["repo"])
     result = await ctx.app.github_client.assign_issue(repo, args["number"], [login])
-    from illo.connectors.github_tasks import assigned
+    from illo.connectors.github_tasks import assigned, capture
     from illo.db import one
 
-    mapping = await one(ctx.conn, "SELECT task_id FROM task_tickets WHERE url=%s",
-                        (f"https://github.com/{repo}/issues/{args['number']}",))
+    url = f"https://github.com/{repo}/issues/{args['number']}"
+    mapping = await one(ctx.conn, "SELECT task_id FROM task_tickets WHERE url=%s", (url,))
     if mapping:
         await assigned(ctx.app, ctx.conn, mapping["task_id"], login)
         result["task_id"] = mapping["task_id"]
+    elif ctx.app.workspace.config.github.task_list:
+        draft = await one(
+            ctx.conn,
+            """SELECT content FROM drafts
+            WHERE kind='github_assign_issue' AND content ? 'outside_ticket'
+              AND content->'arguments'->>'repo'=%s
+              AND (content->'arguments'->>'number')::int=%s
+            ORDER BY id DESC LIMIT 1""",
+            (repo, args["number"]),
+        )
+        if draft:
+            content = draft["content"] or {}
+            outside = content.get("outside_ticket") or {}
+            event = None
+            if outside.get("run_id"):
+                event = await one(
+                    ctx.conn,
+                    "SELECT e.* FROM runs r JOIN events e ON e.id=r.event_id WHERE r.id=%s",
+                    (outside["run_id"],),
+                )
+            if event is None:
+                event = await source_event(ctx)
+            gh_issue = content.get("github_issue") or {}
+            issue_info = {
+                "html_url": url,
+                "title": gh_issue.get("title") or result.get("title") or f"{repo.split('/')[-1]}#{args['number']}",
+                "assignees": [{"login": login}],
+            }
+            task_id = await capture(ctx.app, ctx.conn, repo, issue_info, login, event)
+            if task_id:
+                result["task_id"] = task_id
     return result
 
 

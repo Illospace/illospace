@@ -264,20 +264,19 @@ async def cancel_ask(
 ) -> tuple[dict | None, bool]:
     """Source refs belong to the calling token; IDs also permit owner token rotation."""
     from illo.board import doors
-    from illo.ledger import asks, board
+    from illo.ledger import board
 
     found = await one(
         conn,
-        f"""SELECT a.id FROM asks a JOIN tokens t ON t.id=a.requester_token_id
+        """SELECT a.id FROM asks a JOIN tokens t ON t.id=a.requester_token_id
         WHERE t.person_id=%s AND ((%s::bigint IS NOT NULL AND a.id=%s)
-          OR (%s::text IS NOT NULL AND a.source_ref=%s AND a.requester_token_id=%s))
-          AND NOT {asks.BOARD_NATIVE_SQL}""",
+          OR (%s::text IS NOT NULL AND a.source_ref=%s AND a.requester_token_id=%s))""",
         (token["person_id"], ask_id, ask_id, source_ref, source_ref, token["id"]),
     )
     if not found:
         return None, False
     row = await board.lock_for_ask(conn, found["id"])
-    if not row or await asks.is_board_native(conn, row):
+    if not row:
         return None, False
     changed = False
     if row["state"] == "open":

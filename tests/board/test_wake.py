@@ -183,9 +183,9 @@ async def test_only_authenticated_decision_wakes_a_decision_needed_post(wake_ctx
     wake_ctx.workspace.config.board.max_consecutive_agent_posts = 2
     wake_ctx.workspace.config.board.coordinator.quiet_hours = False
     wake_ctx.workspace.config.board.coordinator.thread_cooldown_minutes = 0
-    worker, responder = await client(agent="build"), await client("ben")
+    worker, responder, other = await client(agent="build"), await client("ben"), await client("chloe")
     pending = await worker.call("board_post", {"ticket_url": TICKET, **DECISION})
-    await responder.call("board_post", {
+    await other.call("board_post", {
         "thread_id": pending["thread_id"], "reply_to_post_id": pending["post_id"],
         "kind": "answer", "text": "I think this is the answer.",
     })

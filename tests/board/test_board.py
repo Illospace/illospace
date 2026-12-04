@@ -131,7 +131,8 @@ async def test_only_explicit_human_answer_completes_each_decision(app, client, f
     await ada.call("board_post", {"thread_id": thread_id, "text": "I decide", "kind": "decision"}, error=True)
     await ada.call("board_post", {"thread_id": thread_id, "text": "Spoof", "actor": "person:ben"}, error=True)
     await ada.call("board_resolve", {"thread_id": thread_id}, error=True)
-    await ada.call("ask_cancel", {"ask_id": first["ask_id"]}, error=True)
+    ben_client = await client("ben")
+    await ben_client.call("ask_cancel", {"ask_id": first["ask_id"]}, error=True)
     async with ctx.pool.connection() as conn:
         ben = await people.get(conn, "ben")
         rule = await rules.create(conn, owner_person_id=ben["id"], text="Use the first date",
