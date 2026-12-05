@@ -19,11 +19,12 @@ from illo.ledger import board, sensors
 MAX_ATTEMPTS = 3
 POLL_MAX_AGE = timedelta(hours=24)
 POLL_THREADS = 200
-POLL_FALLBACKS = 50
+POLL_CHECKS = 200
 APP_REQUIRED = "Board GitHub wakes need the GitHub App."
 THREAD_UNAVAILABLE = "The thread no longer permits this wake."
 STALE_WAKE = "The wake expired after 24 hours."
 ALREADY_ACKED = "The board mention was already acknowledged."
+COVERED = "Covered by the delivery of a newer post in the thread."
 
 
 class RetryWake(RuntimeError):
@@ -702,13 +703,15 @@ async def drain(ctx):
             break
 
 
-async def _poll_caller(conn, workspace, token):
+async def _poll_caller(conn, workspace, token, *, lock=False):
     if not workspace.config.board.enabled or token["scopes"] not in (["wake"], ["agent"]):
         raise ValueError("This token cannot pull board wakes.")
-    current = await one(conn, """
+    # The shared lock makes a revocation wait until this pull commits.
+    current = await one(conn, f"""
         SELECT t.id,t.person_id,t.label,t.scopes,t.agent_key,p.key AS person_key
         FROM tokens t JOIN people p ON p.id=t.person_id
         WHERE t.id=%s AND t.person_id=%s AND t.revoked_at IS NULL AND p.active
+        {"FOR SHARE OF t, p" if lock else ""}
     """, (token["id"], token["person_id"]))
     if not current or current["scopes"] not in (["wake"], ["agent"]) or not current["agent_key"]:
         raise ValueError("This token cannot pull board wakes.")
@@ -718,14 +721,11 @@ async def _poll_caller(conn, workspace, token):
     return current, agent
 
 
-async def _poll_check(conn, workspace, thread_id, post_id, metas, target, agent, cutoff):
-    """Return (None, meta) when the post may wake the agent now, else (reason, None)."""
-    post = None
-    for meta in metas:
-        post = await _agent_wake_post(conn, workspace, thread_id, post_id, target, agent,
-                                      **_decode_candidate(meta), delivery=True)
-        if post:
-            break
+async def _poll_check(conn, workspace, row, target, agent, cutoff):
+    """Return (None, post) when the row's post may wake the agent now, else (reason, None)."""
+    meta = {k: v for k, v in (row["payload"] or {}).items() if k != "coalesced"}
+    post = await _agent_wake_post(conn, workspace, row["thread_id"], row["post_id"], target, agent,
+                                  **_decode_candidate(meta), delivery=True)
     if not post:
         return THREAD_UNAVAILABLE, None
     if post["at"] < cutoff:
@@ -734,85 +734,44 @@ async def _poll_check(conn, workspace, thread_id, post_id, metas, target, agent,
     if await one(conn, """
         SELECT 1 FROM board_mention_acks
         WHERE post_id=%s AND reader_key=%s AND target=ANY(%s)
-    """, (post_id, target, [target, f"person:{agent.owner}"])):
+    """, (row["post_id"], target, [target, f"person:{agent.owner}"])):
         return ALREADY_ACKED, None
-    return None, (post, meta)
+    return None, post
 
 
-async def _finish_rows(conn, ids, reason):
-    if ids:
+async def _pull_thread(conn, workspace, agent, target, thread_id, cutoff, budget):
+    """Pick the newest deliverable due post of one thread. Return (row, post, checks) or (None, None, checks)."""
+    # One puller per (agent, thread) at a time; another puller skips the thread.
+    key = f"board_wake_poll:{target}:{thread_id}"
+    if not (await one(conn, "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS ok", (key,)))["ok"]:
+        return None, None, 0
+    # A live lease means a delivery is in flight for this thread. Wait for its ack or expiry.
+    if await one(conn, """
+        SELECT 1 FROM board_wakes WHERE thread_id=%s AND target_kind='poll' AND target_ref=%s
+          AND finished_at IS NULL AND lease_until>clock_timestamp()
+    """, (thread_id, target)):
+        return None, None, 0
+    # Each poll row names one post. Older rows wait: the ack of a newer delivery covers them.
+    rows = await all_rows(conn, """
+        SELECT * FROM board_wakes
+        WHERE thread_id=%s AND target_kind='poll' AND target_ref=%s
+          AND finished_at IS NULL AND due_at<=clock_timestamp()
+        ORDER BY post_id DESC, id DESC
+        LIMIT %s
+        FOR UPDATE
+    """, (thread_id, target, budget))
+    checks = 0
+    for row in rows:
+        checks += 1
+        reason, post = await _poll_check(conn, workspace, row, target, agent, cutoff)
+        if post:
+            return row, post, checks
         await conn.execute("""
             UPDATE board_wakes
             SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
-            WHERE id=ANY(%s)
-        """, (reason, list(ids)))
-
-
-async def _pull_thread(conn, workspace, current, agent, target, thread_id, cutoff):
-    # One puller per (agent, thread) at a time; another puller skips the thread.
-    if not (await one(conn, "SELECT pg_try_advisory_xact_lock(hashtext(%s), %s) AS ok",
-                      (f"board_wake_poll:{target}", thread_id)))["ok"]:
-        return None
-    rows = await all_rows(conn, """
-        SELECT *, lease_until>clock_timestamp() AS leased FROM board_wakes
-        WHERE thread_id=%s AND target_kind='poll' AND target_ref=%s AND finished_at IS NULL
-        ORDER BY id FOR UPDATE
-    """, (thread_id, target))
-    # A live lease means a delivery is in flight for this thread. Wait for its ack or expiry.
-    if not rows or any(r["leased"] for r in rows):
-        return None
-    candidates: dict[int, list[dict]] = {}
-    for row in rows:
-        for post_id, meta in _row_candidates(row):
-            metas = candidates.setdefault(post_id, [])
-            if meta not in metas:
-                metas.append(meta)
-    winner = None
-    reason = None
-    order = sorted(candidates, reverse=True)
-    for index, post_id in enumerate(order):
-        why, found = await _poll_check(conn, workspace, thread_id, post_id, candidates[post_id],
-                                       target, agent, cutoff)
-        if found:
-            winner = (post_id, *found, order[index + 1:])
-            break
-        reason = reason or why
-    if winner is None:
-        await _finish_rows(conn, [r["id"] for r in rows], reason or THREAD_UNAVAILABLE)
-        return None
-
-    post_id, post, meta, older = winner
-    # Keep every older candidate unpruned: pull rechecks each one if this delivery is not acked.
-    fallback = [{"post_id": pid, **m} for pid in older for m in candidates[pid]][:POLL_FALLBACKS]
-    payload = {**meta, **({"coalesced": fallback} if fallback else {})}
-    # The leased row always carries the delivered post, so one wake_id names one post.
-    lease = next((r for r in rows if r["post_id"] == post_id), None)
-    if lease is None:
-        lease = await one(conn, """
-            SELECT * FROM board_wakes WHERE post_id=%s AND target_kind='poll' AND target_ref=%s
-            FOR UPDATE
-        """, (post_id, target))
-    if lease is None:
-        lease = await one(conn, """
-            INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,payload)
-            VALUES (%s,%s,'poll',%s,%s) RETURNING *
-        """, (thread_id, post_id, target, Jsonb(payload)))
-    await _finish_rows(conn, [r["id"] for r in rows if r["id"] != lease["id"]], SUPERSEDED)
-    await conn.execute("""
-        UPDATE board_wakes
-        SET finished_at=NULL, last_error=NULL, payload=%s, attempts=attempts+1,
-            lease_id=%s, lease_until=clock_timestamp()+interval '60 seconds'
-        WHERE id=%s
-    """, (Jsonb(payload), f"tok:{int(current['id'])}:{uuid4().hex}", lease["id"]))
-    return {
-        "wake_id": lease["id"],
-        "event": "board.wake",
-        "target": target,
-        "thread_id": thread_id,
-        "post_id": post_id,
-        "kind": post["kind"],
-        "at": post["at"].isoformat(),
-    }
+            WHERE id=%s
+        """, (reason, row["id"]))
+    return None, None, checks
 
 
 async def pull_wakes(conn, *, workspace, token, limit=20):
@@ -822,25 +781,54 @@ async def pull_wakes(conn, *, workspace, token, limit=20):
         return {"wakes": []}
     detail = json.dumps({"owner": current["person_key"], "label": current["label"][:120]})
     await sensors.ok(conn, f"board_wake:{agent.key}", detail=detail)
+    # The heartbeat write can wait behind another pull. Check the caller again, and hold it.
+    current, agent = await _poll_caller(conn, workspace, token, lock=True)
     target = f"agent:{agent.key}"
     cutoff = (await one(conn, "SELECT clock_timestamp() AS now"))["now"] - POLL_MAX_AGE
     # Oldest waiting thread first, so a busy board cannot starve a quiet thread.
     threads = await all_rows(conn, """
         SELECT w.thread_id FROM board_wakes w
         WHERE w.target_kind='poll' AND w.target_ref=%s AND w.finished_at IS NULL
-          AND w.due_at<=clock_timestamp()
         GROUP BY w.thread_id
         HAVING NOT bool_or(COALESCE(w.lease_until>clock_timestamp(), false))
-        ORDER BY min(w.due_at), w.thread_id
+           AND bool_or(w.due_at<=clock_timestamp())
+        ORDER BY min(w.due_at) FILTER (WHERE w.due_at<=clock_timestamp()), w.thread_id
         LIMIT %s
     """, (target, POLL_THREADS))
-    wakes = []
-    for row in threads:
-        if len(wakes) >= limit:
+    budget = POLL_CHECKS
+    picked = []
+    for item in threads:
+        if len(picked) >= limit or budget <= 0:
             break
-        if notice := await _pull_thread(conn, workspace, current, agent, target, row["thread_id"], cutoff):
-            wakes.append(notice)
-    return {"wakes": wakes}
+        row, post, checks = await _pull_thread(conn, workspace, agent, target, item["thread_id"],
+                                               cutoff, budget)
+        budget -= checks
+        if row:
+            picked.append((row, post))
+    if not picked:
+        return {"wakes": []}
+    # Start every lease after the selection work, so no lease expires before the reply.
+    lease_id = f"tok:{int(current['id'])}:{uuid4().hex}"
+    leased = await one(conn, """
+        UPDATE board_wakes
+        SET attempts=attempts+1, lease_id=%s, lease_until=clock_timestamp()+interval '60 seconds'
+        WHERE id=ANY(%s)
+        RETURNING lease_until
+    """, (lease_id, [row["id"] for row, _ in picked]))
+    # A retry goes to the back of the queue: the thread is due again only when the lease ends.
+    await conn.execute("""
+        UPDATE board_wakes SET due_at=GREATEST(due_at, %s)
+        WHERE thread_id=ANY(%s) AND target_kind='poll' AND target_ref=%s AND finished_at IS NULL
+    """, (leased["lease_until"], [row["thread_id"] for row, _ in picked], target))
+    return {"wakes": [{
+        "wake_id": row["id"],
+        "event": "board.wake",
+        "target": target,
+        "thread_id": row["thread_id"],
+        "post_id": row["post_id"],
+        "kind": post["kind"],
+        "at": post["at"].isoformat(),
+    } for row, post in picked]}
 
 
 async def ack_wakes(conn, *, workspace, token, wake_ids):
@@ -851,7 +839,7 @@ async def ack_wakes(conn, *, workspace, token, wake_ids):
         return {"acked": 0}
     target = f"agent:{agent.key}"
     prefix = f"tok:{int(current['id'])}:%"
-    cursor = await conn.execute("""
+    done = await all_rows(conn, """
         UPDATE board_wakes
         SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=NULL
         WHERE id=ANY(%s)
@@ -860,5 +848,14 @@ async def ack_wakes(conn, *, workspace, token, wake_ids):
           AND finished_at IS NULL
           AND lease_id LIKE %s
           AND lease_until>clock_timestamp()
+        RETURNING thread_id, post_id
     """, (ids, target, prefix))
-    return {"acked": cursor.rowcount}
+    # The agent now reads the thread, so the delivery also covers older waiting posts there.
+    for row in done:
+        await conn.execute("""
+            UPDATE board_wakes
+            SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
+            WHERE thread_id=%s AND target_kind='poll' AND target_ref=%s AND finished_at IS NULL
+              AND post_id<%s AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+        """, (COVERED, row["thread_id"], target, row["post_id"]))
+    return {"acked": len(done)}

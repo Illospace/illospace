@@ -61,7 +61,8 @@ def allowed_tools(
             names = names - OWNER_AGENT_TOOLS
         return (names | board.NAMES | wake_tools) if board_enabled else names
     if token["scopes"] == ["collector"]:
-        return COLLECTOR_TOOLS
+        # Collector tokens never carry an agent; refuse one that does instead of guessing.
+        return frozenset() if token.get("agent_key") else COLLECTOR_TOOLS
     if token["scopes"] == ["wake"]:
         # A wake token delivers one agent's board wakes and can do nothing else.
         return wake_tools

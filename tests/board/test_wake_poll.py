@@ -15,6 +15,16 @@ BUILD = "agent:build"
 ENVELOPE = {"wake_id", "event", "target", "thread_id", "post_id", "kind", "at"}
 
 
+async def expire_leases(conn):
+    # A real expiry passes both the lease end and the retry due time, which pull sets equal.
+    await conn.execute("""
+        UPDATE board_wakes SET due_at=LEAST(due_at, clock_timestamp()),
+            lease_until=CASE WHEN lease_until IS NULL THEN NULL
+                             ELSE clock_timestamp()-interval '1 millisecond' END
+        WHERE finished_at IS NULL
+    """)
+
+
 def poll_agent(ctx, key="build"):
     agent = next(a for a in ctx.workspace.agents if a.key == key)
     agent.board_wake = BoardWakeConfig(type="poll")
@@ -106,7 +116,7 @@ async def test_pull_is_opaque_ack_is_separate_from_read_state_and_push_ignores_p
 
     # An unacked lease becomes due again after it expires.
     async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+        await expire_leases(conn)
     again = await collector.call("board_wake_pull")
     assert [w["wake_id"] for w in again["wakes"]] == [notice["wake_id"]]
 
@@ -119,27 +129,87 @@ async def test_pull_is_opaque_ack_is_separate_from_read_state_and_push_ignores_p
     assert await collector.call("board_wake_pull") == {"wakes": []}
 
 
-async def test_pull_coalesces_each_thread_to_its_newest_post(wake_ctx, poll):  # noqa: F811
+async def test_one_wake_per_thread_and_the_ack_covers_older_posts(wake_ctx, poll):  # noqa: F811
     _, collector, studio = await poll()
     first = await studio.call("board_post", {"title": "One", "text": "a", "mentions": [BUILD]})
-    # A leased row is skipped by enqueue coalescing, so the next post gets its own row.
-    async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()+interval '1 hour'")
     second = await studio.call("board_post", {
         "thread_id": first["thread_id"], "text": "b", "mentions": [BUILD],
     })
     other = await studio.call("board_post", {"title": "Two", "text": "c", "mentions": [BUILD]})
-    async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=NULL")
-    assert len([r for r in await outbox(wake_ctx) if r["finished_at"] is None]) == 3
+    # Poll rows are not merged at enqueue: each post keeps its own row.
+    assert [r["post_id"] for r in await outbox(wake_ctx)] == [
+        first["post_id"], second["post_id"], other["post_id"]]
     pulled = await collector.call("board_wake_pull")
     by_thread = {w["thread_id"]: w["post_id"] for w in pulled["wakes"]}
     assert by_thread == {first["thread_id"]: second["post_id"], other["thread_id"]: other["post_id"]}
-    rows = await outbox(wake_ctx)
-    open_rows = [r for r in rows if r["finished_at"] is None]
-    assert len(open_rows) == 2
-    assert all(r["lease_until"] for r in open_rows)
-    assert {r["last_error"] for r in rows if r["finished_at"]} == {wake.SUPERSEDED}
+    # The older post waits, unleased, while its thread has a delivery in flight.
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+    acked = await collector.call("board_wake_ack", {"wake_ids": [w["wake_id"] for w in pulled["wakes"]]})
+    assert acked == {"acked": 2}
+    rows = {r["post_id"]: r for r in await outbox(wake_ctx)}
+    assert all(r["finished_at"] for r in rows.values())
+    assert rows[first["post_id"]]["last_error"] == wake.COVERED
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+
+
+async def test_a_post_after_the_delivery_is_not_covered_by_its_ack(wake_ctx, poll):  # noqa: F811
+    _, collector, studio = await poll()
+    first = await studio.call("board_post", {"title": "One", "text": "a", "mentions": [BUILD]})
+    [notice] = (await collector.call("board_wake_pull"))["wakes"]
+    later = await studio.call("board_post", {"thread_id": first["thread_id"], "text": "b", "mentions": [BUILD]})
+    assert await collector.call("board_wake_ack", {"wake_ids": [notice["wake_id"]]}) == {"acked": 1}
+    [again] = (await collector.call("board_wake_pull"))["wakes"]
+    assert again["post_id"] == later["post_id"]
+
+
+async def test_many_unread_posts_keep_the_oldest_one_reachable(wake_ctx, poll, monkeypatch):  # noqa: F811
+    build_agent, collector, studio = await poll()
+    monkeypatch.setattr(wake, "POLL_CHECKS", 5)
+    posts = [await studio.call("board_post", {"title": "Busy", "text": "0", "mentions": [BUILD]})]
+    for n in range(1, 8):
+        posts.append(await studio.call("board_post", {
+            "thread_id": posts[0]["thread_id"], "text": str(n), "mentions": [BUILD]}))
+    await build_agent.call("board_ack", {"post_ids": [p["post_id"] for p in posts[1:]]})
+    # The first pull spends its check budget on read posts; the next one reaches the oldest.
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+    [notice] = (await collector.call("board_wake_pull"))["wakes"]
+    assert notice["post_id"] == posts[0]["post_id"]
+
+
+async def test_a_future_row_is_not_delivered_early(wake_ctx, poll):  # noqa: F811
+    _, collector, studio = await poll()
+    first = await studio.call("board_post", {"title": "Due", "text": "a", "mentions": [BUILD]})
+    later = await studio.call("board_post", {"thread_id": first["thread_id"], "text": "b", "mentions": [BUILD]})
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE board_wakes SET due_at=clock_timestamp()+interval '10 minutes' WHERE post_id=%s",
+                           (later["post_id"],))
+    [notice] = (await collector.call("board_wake_pull"))["wakes"]
+    assert notice["post_id"] == first["post_id"]
+    rows = {r["post_id"]: r for r in await outbox(wake_ctx)}
+    assert rows[later["post_id"]]["finished_at"] is None
+
+
+async def test_a_retried_thread_goes_behind_other_waiting_threads(wake_ctx, poll):  # noqa: F811
+    _, collector, studio = await poll()
+    one_ = await studio.call("board_post", {"title": "One", "text": "a", "mentions": [BUILD]})
+    two = await studio.call("board_post", {"title": "Two", "text": "b", "mentions": [BUILD]})
+    seen = []
+    for _ in range(3):
+        [notice] = (await collector.call("board_wake_pull", {"limit": 1}))["wakes"]
+        seen.append(notice["thread_id"])
+        async with wake_ctx.pool.connection() as conn:
+            await expire_leases(conn)
+    assert seen[:2] == [one_["thread_id"], two["thread_id"]]
+
+
+async def test_a_revoked_wake_token_cannot_pull(wake_ctx, poll):  # noqa: F811
+    _, collector, studio = await poll()
+    await studio.call("board_post", {"title": "Revoked", "text": "a", "mentions": [BUILD]})
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tokens SET revoked_at=now() WHERE id=%s", (collector.token_id,))
+    response = await collector.rpc("tools/call", {"name": "board_wake_pull", "arguments": {}})
+    assert response.status_code == 401 or "error" in response.json() or response.json()["result"]["isError"]
+    assert [r["lease_until"] for r in await outbox(wake_ctx)] == [None]
 
 
 async def test_pull_limit_leaves_other_threads_due(wake_ctx, poll):  # noqa: F811
@@ -206,7 +276,7 @@ async def test_pull_delivers_live_headstart_and_drops_expired_one(wake_ctx, poll
         await conn.execute("""
             UPDATE board_episodes SET headstart_until=clock_timestamp()-interval '1 minute' WHERE id=%s
         """, (episode["id"],))
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+        await expire_leases(conn)
     assert await collector.call("board_wake_pull") == {"wakes": []}
     row = await one_row(wake_ctx, notice["wake_id"])
     assert row["finished_at"] and row["last_error"] == wake.THREAD_UNAVAILABLE
@@ -244,7 +314,7 @@ async def test_cross_agent_and_cross_token_isolation(wake_ctx, poll, client):  #
     assert await studio_collector.call("board_wake_ack", {"wake_ids": [wake_id]}) == {"acked": 0}
     assert await second.call("board_wake_ack", {"wake_ids": [wake_id]}) == {"acked": 0}
     async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+        await expire_leases(conn)
     assert await collector.call("board_wake_ack", {"wake_ids": [wake_id]}) == {"acked": 0}
     [again] = (await second.call("board_wake_pull"))["wakes"]
     assert again["wake_id"] == wake_id
@@ -318,12 +388,12 @@ async def test_newest_deliverable_post_wins_and_each_wake_id_names_one_post(wake
     [first] = (await collector.call("board_wake_pull"))["wakes"]
     assert first["post_id"] == posts[2]["post_id"]
     rows = await outbox(wake_ctx)
-    assert len([r for r in rows if r["finished_at"] is None]) == 1
+    assert [r["post_id"] for r in rows if r["lease_until"]] == [posts[2]["post_id"]]
 
     # The newest post is read before the ack arrives; the retry names the next post with a new ID.
     await build_agent.call("board_ack", {"post_ids": [posts[2]["post_id"]]})
     async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+        await expire_leases(conn)
     [second] = (await collector.call("board_wake_pull"))["wakes"]
     assert second["post_id"] == posts[1]["post_id"] and second["wake_id"] != first["wake_id"]
     # A late ack for the first delivery cannot acknowledge the second one.
@@ -332,7 +402,7 @@ async def test_newest_deliverable_post_wins_and_each_wake_id_names_one_post(wake
     # The oldest post's fallback survives both pulls.
     await build_agent.call("board_ack", {"post_ids": [posts[1]["post_id"]]})
     async with wake_ctx.pool.connection() as conn:
-        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+        await expire_leases(conn)
     [third] = (await collector.call("board_wake_pull"))["wakes"]
     assert third["post_id"] == posts[0]["post_id"]
     assert await collector.call("board_wake_ack", {"wake_ids": [third["wake_id"]]}) == {"acked": 1}
