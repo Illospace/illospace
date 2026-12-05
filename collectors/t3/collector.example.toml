@@ -10,6 +10,15 @@ share = "private"  # Use "team" only for sessions that the team may read.
 # data_path = "~/.t3"  # Optional read-only SQLite fallback.
 # environment_id = "acme-environment"  # Optional cross-device thread links.
 
+# Board wakes: off by default. See "Board wakes" in docs/collectors.md.
+# board_wakes = true
+# wake_poll_seconds = 5
+# cold_policy = "skip"  # Or "inbox_thread" with cold_inbox_thread_id, or "spawn" with cold_spawn_project_id.
+
 # Omit this table to report all projects. Use T3 project IDs as the keys.
 [projects]
 acme-project = "acme/app"
+
+# One wake token for each local agent: illo token create --scope wake --agent <key>
+# [wake_agents]
+# desk = { token_file = "~/.config/illo/wake-desk", mcp_server = "illo" }

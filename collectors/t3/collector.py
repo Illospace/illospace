@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 import re
 import shlex
 import socket
@@ -34,6 +35,10 @@ from collectors.common import (
     code_fingerprint,
     read_token,
 )
+from collectors.t3.board_wakes import COLD_POLICIES, BoardWakes, WakeAgent, board_post_receipt
+
+# A failing wake tick waits longer each time, up to this many seconds.
+WAKE_BACKOFF_MAX_S = 300
 
 # Illo accepts 1,000 lanes in one report. A machine can have more threads than that.
 LANE_BATCH = 500
@@ -56,10 +61,39 @@ class Config:
     owner: str | None = None
     environment_id: str | None = None
     share: str = "private"
+    board_wakes: bool = False
+    wake_poll_seconds: float = 5
+    wake_agents: dict = field(default_factory=dict)
+    cold_policy: str = "skip"
+    cold_inbox_thread_id: str | None = None
+    cold_spawn_project_id: str | None = None
+    cold_spawn_max: int = 2
 
     def __post_init__(self):
         if self.share not in {"private", "team"}:
             raise CollectorError("Set share to private or team.")
+        if not isinstance(self.wake_agents, dict):
+            raise CollectorError("The wake agent map must be a TOML table.")
+        self.wake_agents = {
+            key: value if isinstance(value, WakeAgent) else WakeAgent.parse(key, value)
+            for key, value in self.wake_agents.items()
+        }
+        if self.cold_policy not in COLD_POLICIES:
+            raise CollectorError("Set cold_policy to skip, inbox_thread, or spawn.")
+        if self.wake_poll_seconds <= 0 or self.cold_spawn_max < 1:
+            raise CollectorError("The wake poll time and the spawn cap must be positive.")
+        if not self.board_wakes:
+            return
+        if not self.wake_agents:
+            raise CollectorError("Board wakes need at least one wake agent with its wake token.")
+        if len({agent.mcp_server for agent in self.wake_agents.values()}) != len(self.wake_agents):
+            raise CollectorError("Give each wake agent its own mcp_server name.")
+        if not self.t3_token_file:
+            raise CollectorError("Board wakes need ILLO_T3_TOKEN_FILE to send to T3.")
+        if self.cold_policy == "inbox_thread" and not self.cold_inbox_thread_id:
+            raise CollectorError("The inbox_thread policy needs cold_inbox_thread_id.")
+        if self.cold_policy == "spawn" and not self.cold_spawn_project_id:
+            raise CollectorError("The spawn policy needs cold_spawn_project_id.")
 
     @classmethod
     def load(cls, path: Path | None = None) -> Config:
@@ -85,6 +119,7 @@ class Config:
             if values.get(key):
                 values[key] = Path(values[key]).expanduser()
         values["poll_seconds"] = float(values.get("poll_seconds", 30))
+        values["wake_poll_seconds"] = float(values.get("wake_poll_seconds", 5))
         if values["poll_seconds"] <= 0:
             raise CollectorError("The poll time must be positive.")
         if not values.get("mcp_url") or not values.get("token_file"):
@@ -120,6 +155,7 @@ class Thread:
     parent_ref: str | None = None
     links: list[str] = field(default_factory=list)
     progress: dict | None = None
+    board_posts: list[tuple[str, int, int]] = field(default_factory=list)
 
 
 def step_list(item):
@@ -465,6 +501,12 @@ class T3Source:
                                      if item.get("runId") == latest_run])
         if "progress" in projection:
             progress = projection["progress"]
+        servers = {agent.mcp_server for agent in self.config.wake_agents.values()}
+        board_posts = [
+            receipt
+            for item in projection.get("turnItems", [])
+            if servers and (receipt := board_post_receipt(item, servers))
+        ]
         return Thread(
             thread_id,
             row["title"],
@@ -478,6 +520,7 @@ class T3Source:
             lineage.get("parentThreadId") if is_step else None,
             task_links(row, projection),
             progress,
+            board_posts,
         )
 
     def _sqlite_threads(self) -> list[Thread]:
@@ -601,6 +644,50 @@ class T3Source:
                 "The read-only T3 database is unavailable or its schema changed."
             ) from error
 
+    def thread_open(self, thread_id: str | None) -> bool:
+        """True when the local thread exists and is not archived or deleted."""
+        if not thread_id:
+            return False
+        if self.config.data_path:
+            path = self.config.data_path
+            if path.is_dir():
+                path = path / "userdata/statev2.sqlite"
+            try:
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                    row = connection.execute(
+                        "SELECT project_id FROM orchestration_v2_projection_threads "
+                        "WHERE thread_id=? AND deleted_at IS NULL AND archived_at IS NULL",
+                        (thread_id,),
+                    ).fetchone()
+            except sqlite3.Error as error:
+                raise CollectorError("The read-only T3 database is unavailable.") from error
+            return bool(row) and (not self.config.projects or row[0] in self.config.projects)
+        shell = self._get("/api/orchestration/shell")
+        return any(
+            row.get("id") == thread_id and not row.get("deletedAt") and not row.get("archivedAt")
+            and self._selected(row)
+            for row in shell.get("threads", [])
+        )
+
+    def send(self, thread_id: str, message: str, request_id: str) -> None:
+        if not self.token:
+            raise CollectorError("Set ILLO_T3_TOKEN_FILE before board wake delivery.")
+        # T3 drops a repeated clientRequestId, so a retry never adds a second turn.
+        self.mcp.call("t3_thread_send", {
+            "threadId": thread_id, "message": message, "mode": "queue", "clientRequestId": request_id,
+        })
+
+    def launch(self, project_id: str, title: str, message: str, request_id: str) -> str | None:
+        if not self.token:
+            raise CollectorError("Set ILLO_T3_TOKEN_FILE before board wake delivery.")
+        result = self.mcp.call("t3_thread_launch", {
+            "projectId": project_id, "title": title, "message": message, "clientRequestId": request_id,
+        })
+        if isinstance(result, dict):
+            value = result.get("threadId") or (result.get("thread") or {}).get("threadId")
+            return value if isinstance(value, str) else None
+        return None
+
     def deliver(self, thread: Thread, pending: Pending, answer: dict, message: str) -> None:
         if not self.token:
             raise CollectorError("Set ILLO_T3_TOKEN_FILE before answer delivery.")
@@ -638,6 +725,9 @@ class Collector:
         self.state.setdefault("lanes", {})
         self.state.setdefault("asks", {})
         self.state.setdefault("delivered", {})
+        self.wakes = (
+            BoardWakes(self, list(config.wake_agents.values())) if config.board_wakes else None
+        )
 
     def save(self) -> None:
         atomic_json(self.config.state_file, self.state)
@@ -710,6 +800,8 @@ class Collector:
 
     def poll(self) -> None:
         threads = self.source.list_threads()
+        if self.wakes and not self.config.data_path:
+            self.wakes.scan_threads(threads)
         now = self.clock()
         refresh = now - self.state.get("refreshed_at", 0) >= 600
         lanes = [self.lane(thread) for thread in threads]
@@ -841,6 +933,65 @@ def _code_changed(loaded_fingerprint: str) -> bool:
         return False
 
 
+def wake_delay(config: Config, failures: int) -> float:
+    """Wait the normal tick after success. Back off with jitter after each failure."""
+    if not failures:
+        return config.wake_poll_seconds
+    base = min(config.wake_poll_seconds * 2 ** failures, WAKE_BACKOFF_MAX_S)
+    return base * random.uniform(0.75, 1.25)
+
+
+def _poll_once(collector: Collector, loaded_fingerprint: str, once: bool) -> int | None:
+    try:
+        collector.poll()
+    except (CollectorError, KeyError, TypeError, ValueError, OSError):
+        print("The collector poll failed. Check the config and the local sources.", file=sys.stderr)
+        if once:
+            return 1
+    if not once and _code_changed(loaded_fingerprint):
+        print(
+            "The collector code changed. The collector stops so that its service "
+            "starts the new code.",
+            file=sys.stderr,
+        )
+        return RESTART_EXIT
+    return None
+
+
+def run(collector: Collector, config: Config, loaded_fingerprint: str, *, once: bool,
+        clock=None, sleep=None) -> int:
+    """Run the lane scan every poll_seconds and the board wake tick every wake_poll_seconds."""
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    if not collector.wakes:
+        while True:
+            if (code := _poll_once(collector, loaded_fingerprint, once)) is not None:
+                return code
+            if once:
+                return 0
+            sleep(config.poll_seconds)
+    next_lane = next_wake = clock()
+    failures = 0
+    while True:
+        if clock() >= next_lane:
+            next_lane = clock() + config.poll_seconds
+            if (code := _poll_once(collector, loaded_fingerprint, once)) is not None:
+                return code
+        if clock() >= next_wake:
+            try:
+                collector.wakes.tick()
+                failures = 0
+            except (CollectorError, KeyError, TypeError, ValueError, OSError):
+                failures += 1
+                print("The board wake tick failed. It retries with a longer wait.", file=sys.stderr)
+                if once:
+                    return 1
+            next_wake = clock() + wake_delay(config, failures)
+        if once:
+            return 0
+        sleep(max(0.2, min(next_lane, next_wake) - clock()))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
@@ -860,26 +1011,7 @@ def main() -> int:
             mcp = MCPClient(config.mcp_url, read_token(config.token_file))
             collector = Collector(config, source, mcp)
             loaded_fingerprint = CODE_VERSION.split("+", 1)[1]
-            while True:
-                try:
-                    collector.poll()
-                except (CollectorError, KeyError, TypeError, ValueError, OSError):
-                    print(
-                        "The collector poll failed. Check the config and the local sources.",
-                        file=sys.stderr,
-                    )
-                    if args.once:
-                        return 1
-                if args.once:
-                    return 0
-                if _code_changed(loaded_fingerprint):
-                    print(
-                        "The collector code changed. The collector stops so that its service "
-                        "starts the new code.",
-                        file=sys.stderr,
-                    )
-                    return RESTART_EXIT
-                time.sleep(config.poll_seconds)
+            return run(collector, config, loaded_fingerprint, once=args.once)
     except (CollectorError, OSError, ValueError, TypeError) as error:
         print(
             str(error) if isinstance(error, CollectorError) else "The collector setup failed.",
