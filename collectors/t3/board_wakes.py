@@ -134,20 +134,27 @@ class BoardWakes:
         }
         self.path = config.state_file.with_name(config.state_file.stem + ".board.json")
         state = json.loads(self.path.read_text()) if self.path.exists() else {}
-        identity = {
-            "mcp_url": config.mcp_url,
+        self.workspace = hashlib.sha256(config.mcp_url.encode()).hexdigest()[:8]
+        routing = {
             "data_path": str(config.data_path),
             "agents": {agent.key: agent.mcp_server for agent in self.agents},
             "projects": sorted(config.projects),
         }
-        if state.get("identity") != identity:
-            # Another Illo workspace or another server map: old bindings and receipts do not apply.
-            state = {"identity": identity}
-        for key in ("bindings", "fallback", "outbox", "done", "spawns"):
+        if state and state.get("workspace") != self.workspace:
+            # Another Illo workspace: its board thread IDs mean other threads. Older T3 records
+            # cannot show which workspace they used, so only posts made from now on bind.
+            state = {"workspace": self.workspace, "cutover": True}
+        state["workspace"] = self.workspace
+        if state.get("routing") != routing:
+            # The delivery journal (outbox, done, spawns) stays. Only the bindings are rebuilt.
+            state["routing"] = routing
+            state["bindings"], state["fallback"], state["scan"] = {}, {}, {}
+        for key in ("bindings", "fallback", "outbox", "done", "spawns", "scan"):
             state.setdefault(key, {})
-        state.setdefault("scan", {})
+        known = set(routing["agents"])
+        for table in ("outbox", "spawns"):
+            state[table] = {k: v for k, v in state[table].items() if v.get("agent") in known}
         self.state = state
-        self.workspace = hashlib.sha256(config.mcp_url.encode()).hexdigest()[:8]
         self.next_at = {agent.key: 0.0 for agent in self.agents}
         self.failures = {agent.key: 0 for agent in self.agents}
         self.dirty = False
@@ -202,23 +209,25 @@ class BoardWakes:
         )
         with closing(sqlite3.connect(self._database().resolve().as_uri() + "?mode=ro", uri=True)) as db:
             top = db.execute("SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_turn_items").fetchone()[0]
+            if "high" in scan and top < scan["high"]:
+                # The table shrank: T3 rebuilt its projection. Old row positions mean nothing now.
+                self.state["bindings"], self.state["fallback"] = {}, {}
+                scan.clear()
             if "high" not in scan:
+                cutover = self.state.pop("cutover", False)
                 # History runs downward from here, a batch per tick, until it reaches row 1.
-                scan.update(high=top, low=top, unfinished=[])
+                scan.update(high=top, low=0 if cutover else top, unfinished=[], history_done=cutover)
                 self.dirty = True
-            unfinished = set(scan["unfinished"])
+            before = sorted(scan["unfinished"])
+            unfinished = set()
             # T3 completes a call in place, so its row keeps its first rowid. Recheck those by ID.
-            if unfinished:
-                marks = ",".join("?" for _ in unfinished)
-                for row in db.execute(select + f"AND i.turn_item_id IN ({marks})", (*names, *unfinished)):
-                    if row[3] not in UNFINISHED:
-                        unfinished.discard(row[1])
+            for start in range(0, len(before), 500):
+                chunk = before[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in db.execute(select + f"AND i.turn_item_id IN ({marks})", (*names, *chunk)):
+                    if row[3] in UNFINISHED:
+                        unfinished.add(row[1])
                     self._take(row, servers)
-                if unfinished:
-                    marks = ",".join("?" for _ in unfinished)
-                    unfinished &= {r[0] for r in db.execute(
-                        "SELECT turn_item_id FROM orchestration_v2_projection_turn_items "
-                        f"WHERE turn_item_id IN ({marks})", tuple(unfinished))}
             start = scan["high"]
             while start < top:
                 end = min(top, start + SCAN_BATCH)
@@ -234,10 +243,11 @@ class BoardWakes:
                         unfinished.add(row[1])
                     self._take(row, servers)
                 scan["low"] = low
-            if top != scan["high"] or sorted(unfinished) != sorted(scan["unfinished"]):
+                self.dirty = True
+            if top != scan["high"] or sorted(unfinished) != before:
                 scan.update(high=top, unfinished=sorted(unfinished))
                 self.dirty = True
-            if scan["low"] == 0 and scan.get("history_done") is not True:
+            if scan["low"] == 0 and not scan.get("history_done"):
                 scan["history_done"] = True
                 self.dirty = True
 
@@ -257,42 +267,46 @@ class BoardWakes:
         self.dirty = True
         for key, done in self.state["done"].items():
             self.state["done"][key] = {w: at for w, at in done.items() if now - at < DONE_KEEP_S}
+        threads = set()
         for table in ("bindings", "fallback"):
-            for key, bindings in self.state[table].items():
+            for bindings in self.state[table].values():
+                threads |= {v["thread"] if isinstance(v, dict) else v for v in bindings.values()}
+        threads |= {s["thread"] for s in self.state["spawns"].values() if s.get("thread")}
+        states = self.source.thread_states(sorted(threads))
+        for table in ("bindings", "fallback"):
+            for bindings in self.state[table].values():
                 for board_thread, value in list(bindings.items()):
-                    local = value["thread"] if isinstance(value, dict) else value
-                    if not self.source.thread_exists(local):
+                    if (value["thread"] if isinstance(value, dict) else value) not in states:
                         del bindings[board_thread]
         for request, spawn in list(self.state["spawns"].items()):
-            if spawn.get("thread") and not self.source.thread_open(spawn["thread"]):
+            # Keep a spawn until its wake is acknowledged, even after its thread closes.
+            if spawn.get("thread") and not spawn["wake_ids"] and not states.get(spawn["thread"], False):
                 del self.state["spawns"][request]
 
     # Delivery -------------------------------------------------------------------------------
 
     def run_due(self) -> float:
         """Run every agent whose time has come. Return seconds until the next one is due."""
-        now = self.clock()
-        due = [agent for agent in self.agents if self.next_at[agent.key] <= now]
+        due = [agent for agent in self.agents if self.next_at[agent.key] <= self.clock()]
         if due:
             try:
                 self.scan()
-                self.prune(now)
+                self.prune(self.clock())
                 self.save()
             except LOOP_ERRORS:
                 print("The board wake scan failed. Check data_path.", file=sys.stderr)
                 for agent in due:
-                    self._failed(agent, now)
+                    self._failed(agent)
                 return self._wait()
             for agent in due:
                 try:
-                    self.deliver(agent, now)
+                    self.deliver(agent, self.clock())
+                    self.save()
                     self.failures[agent.key] = 0
-                    self.next_at[agent.key] = now + self.config.wake_poll_seconds
+                    self.next_at[agent.key] = self.clock() + self.config.wake_poll_seconds
                 except LOOP_ERRORS:
                     print(f"The board wake tick for {agent.key} failed. It retries later.", file=sys.stderr)
-                    self._failed(agent, now)
-                finally:
-                    self.save()
+                    self._failed(agent)
         return self._wait()
 
     def run_once(self) -> bool:
@@ -302,17 +316,30 @@ class BoardWakes:
         self.run_due()
         return not any(self.failures.values())
 
-    def _failed(self, agent: WakeAgent, now: float) -> None:
+    def _failed(self, agent: WakeAgent) -> None:
         self.failures[agent.key] += 1
-        self.next_at[agent.key] = now + backoff(self.config.wake_poll_seconds, self.failures[agent.key])
+        self.next_at[agent.key] = self.clock() + backoff(self.config.wake_poll_seconds, self.failures[agent.key])
 
     def _wait(self) -> float:
         return max(0.2, min(self.next_at.values()) - self.clock())
 
+    def _journal(self, table: str, request: str, entry: dict) -> None:
+        """Write a journal entry to disk before acting on it. Undo it in memory if the write fails."""
+        self.state[table][request] = entry
+        try:
+            self.save(force=True)
+        except OSError:
+            del self.state[table][request]
+            raise
+
     def deliver(self, agent: WakeAgent, now: float) -> None:
+        acks, stuck = self._replay(agent)
+        if not self.state["scan"].get("history_done"):
+            # Until the history read ends, a binding may still change. Deliver nothing new yet.
+            self._ack(agent, acks, now)
+            return
         client = self.clients[agent.key]
         done = self.state["done"].setdefault(agent.key, {})
-        acks = self._replay(agent)
         wakes = client.call("board_wake_pull", {"limit": 20})["wakes"]
         held = {w for entry in self._entries(agent) for w in entry["wake_ids"]}
         groups: dict[str, list[dict]] = {}
@@ -326,11 +353,8 @@ class BoardWakes:
                 continue
             if wake_id in held:
                 continue  # The replay above owns it.
-            board_thread = int(wake["thread_id"])
-            target = self.destination(agent, board_thread)
+            target = self.destination(agent, int(wake["thread_id"]))
             if target is None:
-                if not self.state["scan"].get("history_done"):
-                    continue  # An older post may still bind it. Illo offers it again later.
                 target = self._cold(agent, wake, now)
                 if target is None:
                     acks.append(wake_id)  # skip: drop it, by policy.
@@ -344,15 +368,17 @@ class BoardWakes:
         for target, items in groups.items():
             ids = sorted(int(item["wake_id"]) for item in items)
             threads = ", ".join(str(t) for t in sorted({int(item["thread_id"]) for item in items}))
-            request = f"illo-board-wake-{self.workspace}-" + "-".join(map(str, ids))
+            digest = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()[:20]
+            request = f"illo-board-wake-{self.workspace}-{digest}"
             # Record the exact turn before sending it, so a restart replays the same request.
-            self.state["outbox"][request] = {
+            self._journal("outbox", request, {
                 "agent": agent.key, "thread": target, "wake_ids": ids, "sent": False,
                 "message": WAKE_PROMPT.format(agent=agent.key, threads=threads, server=agent.mcp_server),
-            }
-            self.save(force=True)
+            })
             acks.extend(self._send(request))
         self._ack(agent, acks, now)
+        if stuck:
+            raise CollectorError(f"{stuck} board wake turns for {agent.key} wait for T3.")
 
     def _entries(self, agent: WakeAgent):
         for table in ("outbox", "spawns"):
@@ -360,15 +386,23 @@ class BoardWakes:
                 if entry["agent"] == agent.key and entry.get("wake_ids"):
                     yield entry
 
-    def _replay(self, agent: WakeAgent) -> list[int]:
-        acks = []
-        for request, entry in list(self.state["outbox"].items()):
-            if entry["agent"] == agent.key:
-                acks.extend(self._send(request))
-        for request, spawn in list(self.state["spawns"].items()):
-            if spawn["agent"] == agent.key and spawn.get("wake_ids"):
-                acks.extend(self._launch(agent, request))
-        return acks
+    def _replay(self, agent: WakeAgent) -> tuple[list[int], int]:
+        """Retry each journal entry on its own. One stuck entry never blocks new wakes."""
+        acks, stuck = [], 0
+        for table, retry in (("outbox", self._send), ("spawns", lambda r: self._launch(agent, r))):
+            for request, entry in list(self.state[table].items()):
+                if entry["agent"] != agent.key or not entry.get("wake_ids"):
+                    continue
+                try:
+                    acks.extend(retry(request))
+                except LOOP_ERRORS:
+                    stuck += 1
+                    if table == "outbox" and not entry["sent"] and not self.source.thread_open(entry["thread"]):
+                        # T3 refuses a turn for a closed thread, so it never accepted this one.
+                        # Illo offers the wakes again, and they follow the routing rules.
+                        del self.state["outbox"][request]
+                        self.dirty = True
+        return acks, stuck
 
     def _send(self, request: str) -> list[int]:
         entry = self.state["outbox"][request]
@@ -389,31 +423,27 @@ class BoardWakes:
             return None
         active = sum(
             1 for spawn in self.state["spawns"].values()
-            if not spawn.get("thread") or self.source.thread_open(spawn["thread"])
+            if not spawn.get("thread") or spawn["wake_ids"] or self.source.thread_open(spawn["thread"])
         )
         if active >= self.config.cold_spawn_max:
             return False
         board_thread = int(wake["thread_id"])
         request = f"illo-board-wake-{self.workspace}-spawn-{int(wake['wake_id'])}"
-        # Reserve the slot before the launch: an uncertain reply still holds it.
-        self.state["spawns"][request] = {
+        # Reserve the slot with the exact launch before calling T3: a lost reply still holds it.
+        self._journal("spawns", request, {
             "agent": agent.key, "board_thread": board_thread, "wake_ids": [int(wake["wake_id"])],
-            "thread": None, "at": now,
-        }
-        self.save(force=True)
+            "thread": None, "at": now, "project": self.config.cold_spawn_project_id,
+            "title": f"Illo board thread {board_thread}",
+            "message": WAKE_PROMPT.format(agent=agent.key, threads=board_thread, server=agent.mcp_server),
+        })
         return "spawn:" + request
 
     def _launch(self, agent: WakeAgent, request: str) -> list[int]:
         spawn = self.state["spawns"][request]
         if not spawn.get("thread"):
-            created = self.source.launch(
-                self.config.cold_spawn_project_id,
-                f"Illo board thread {spawn['board_thread']}",
-                WAKE_PROMPT.format(agent=agent.key, threads=spawn["board_thread"], server=agent.mcp_server),
-                request,
-            )
+            created = self.source.launch(spawn["project"], spawn["title"], spawn["message"], request)
             if not created:
-                return []  # Keep the reservation. The same request key reconciles it later.
+                raise CollectorError("T3 did not return the new thread. The same request retries later.")
             spawn["thread"] = created
             self.state["fallback"].setdefault(agent.key, {})[str(spawn["board_thread"])] = created
             self.save(force=True)
@@ -421,18 +451,19 @@ class BoardWakes:
         return list(spawn["wake_ids"])
 
     def _ack(self, agent: WakeAgent, acks: list[int], now: float) -> None:
-        if not acks:
-            return
         ids = sorted(set(acks))
-        # Acknowledge only after T3 accepted each turn and the state file recorded it.
-        self.clients[agent.key].call("board_wake_ack", {"wake_ids": ids})
         done = self.state["done"].setdefault(agent.key, {})
-        for wake_id in ids:
-            done[str(wake_id)] = now
-        for request, entry in list(self.state["outbox"].items()):
-            if entry["agent"] == agent.key and entry["sent"] and set(entry["wake_ids"]) <= set(ids):
-                del self.state["outbox"][request]
-        for spawn in self.state["spawns"].values():
-            if spawn["agent"] == agent.key and spawn.get("thread") and set(spawn["wake_ids"]) <= set(ids):
-                spawn["wake_ids"] = []
-        self.dirty = True
+        # Illo takes at most 50 IDs per call. Record each chunk as soon as Illo confirms it.
+        for start in range(0, len(ids), 50):
+            chunk = ids[start:start + 50]
+            self.clients[agent.key].call("board_wake_ack", {"wake_ids": chunk})
+            for wake_id in chunk:
+                done[str(wake_id)] = now
+            confirmed = set(map(int, done))
+            for request, entry in list(self.state["outbox"].items()):
+                if entry["agent"] == agent.key and entry["sent"] and set(entry["wake_ids"]) <= confirmed:
+                    del self.state["outbox"][request]
+            for spawn in self.state["spawns"].values():
+                if spawn["agent"] == agent.key and spawn.get("thread") and set(spawn["wake_ids"]) <= confirmed:
+                    spawn["wake_ids"] = []
+            self.save(force=True)

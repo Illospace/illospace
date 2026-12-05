@@ -94,7 +94,7 @@ class Config:
             raise CollectorError("The inbox_thread policy needs cold_inbox_thread_id.")
         if self.cold_policy == "spawn" and not self.cold_spawn_project_id:
             raise CollectorError("The spawn policy needs cold_spawn_project_id.")
-        if self.cold_policy == "spawn" and self.projects and self.cold_spawn_project_id not in self.projects:
+        if self.cold_policy == "spawn" and self.cold_spawn_project_id not in self.projects:
             raise CollectorError("Put cold_spawn_project_id in the project map.")
 
     @classmethod
@@ -654,8 +654,28 @@ class T3Source:
         except sqlite3.Error as error:
             raise CollectorError("The read-only T3 database is unavailable.") from error
 
-    def thread_exists(self, thread_id: str | None) -> bool:
-        return self._thread_row(thread_id) is not None
+    def thread_states(self, thread_ids: list[str]) -> dict[str, bool]:
+        """Map each existing local thread to True when it is open. Uses one connection."""
+        result: dict[str, bool] = {}
+        if not thread_ids or not self.config.data_path:
+            return result
+        path = self.config.data_path
+        if path.is_dir():
+            path = path / "userdata/statev2.sqlite"
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                for start in range(0, len(thread_ids), 500):
+                    chunk = thread_ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for thread_id, project, archived in connection.execute(
+                        "SELECT thread_id, project_id, archived_at FROM orchestration_v2_projection_threads "
+                        f"WHERE deleted_at IS NULL AND thread_id IN ({marks})", chunk,
+                    ):
+                        result[thread_id] = archived is None and (
+                            not self.config.projects or project in self.config.projects)
+        except sqlite3.Error as error:
+            raise CollectorError("The read-only T3 database is unavailable.") from error
+        return result
 
     def thread_open(self, thread_id: str | None) -> bool:
         """True when the local thread exists, is not archived, and is in the project map."""
@@ -959,7 +979,12 @@ def run(collector: Collector, config: Config, loaded_fingerprint: str, *, once: 
 
 def _wake_loop(wakes: BoardWakes, sleep) -> None:
     while True:
-        sleep(wakes.run_due())
+        try:
+            delay = wakes.run_due()
+        except Exception:  # noqa: BLE001 - the wake thread must outlive any single failure.
+            print("The board wake thread hit an error. It tries again soon.", file=sys.stderr)
+            delay = 5
+        sleep(delay)
 
 
 def main() -> int:
