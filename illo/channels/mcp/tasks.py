@@ -33,7 +33,7 @@ async def handle(ctx, name, args):
         entries = ledger.visible_lists(workspace, viewer)
         if args.get("key"):
             entries = [ledger.list_config(workspace, args["key"], viewer)]
-        return {"agents": [agent.model_dump() for agent in workspace.agents],
+        return {"agents": [agent.public_summary() for agent in workspace.agents],
                 "lists": [entry.model_dump(exclude={"path"}) for entry in entries]}
     if name == "task_mine":
         holders = [viewer.actor] if ctx.token.get("agent_key") else [
