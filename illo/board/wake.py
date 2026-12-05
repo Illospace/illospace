@@ -45,6 +45,16 @@ async def _pending_worker_post(conn, thread_id, post_id, reply_id, kind=None):
     """, (thread_id, reply_id, post_id, kind, kind, post_id))
 
 
+SUPERSEDED = "Superseded by a newer board post."
+
+
+def _is_rule_decision(post):
+    provenance = post.get("provenance") or {}
+    return (post["actor"] == "illo" and not post.get("is_human")
+            and post.get("token_id") is None and post.get("person_id") is None
+            and post["kind"] == "decision" and provenance.get("via") == "rule")
+
+
 def _illo_resolution(post):
     provenance = post.get("provenance") or {}
     if not (post["actor"] == "illo" and not post.get("is_human")
@@ -53,8 +63,12 @@ def _illo_resolution(post):
     return (
         (post["kind"] == "answer" and provenance.get("via") == "coordinator"
          and provenance.get("purpose") == "answer")
-        or (post["kind"] == "decision" and provenance.get("via") == "rule")
+        or _is_rule_decision(post)
     )
+
+
+def _resets_turn_cap(post):
+    return bool(post.get("is_human")) or _is_rule_decision(post)
 
 
 async def _episode(conn, thread_id, post, prior_pending_post_id, prior_turn_cap_at):
@@ -120,15 +134,20 @@ async def _reply_author_target(conn, thread_id, post):
     reply_kind = {"answer": "question", "decision": "decision_needed"}.get(post["kind"])
     if not reply_id or not reply_kind:
         return None
-    if reply_kind == "decision_needed" and not (post["is_human"] or _illo_resolution(post)):
+    if reply_kind == "decision_needed" and not (post["is_human"] or _is_rule_decision(post)):
         return None
     if post["actor"] == "illo" and not _illo_resolution(post):
         return None
     replied = await one(conn, """
         SELECT p.actor FROM board_posts p
+        JOIN people owner ON owner.id=p.person_id AND owner.active
+        JOIN tokens tok ON tok.id=p.token_id
+          AND tok.person_id=owner.id
+          AND tok.agent_key=substring(p.actor FROM 7)
+          AND tok.revoked_at IS NULL
+          AND tok.scopes=ARRAY['agent']::text[]
         WHERE p.thread_id=%s AND p.id=%s AND p.id<%s
           AND p.kind=%s AND NOT p.is_human AND left(p.actor,6)='agent:'
-          AND p.person_id IS NOT NULL AND p.token_id IS NOT NULL
           AND p.actor<>%s
           AND (p.kind<>'decision_needed' OR EXISTS (
               SELECT 1 FROM asks a WHERE a.id=p.ask_id AND a.state<>'cancelled'
@@ -137,12 +156,62 @@ async def _reply_author_target(conn, thread_id, post):
     return replied["actor"] if replied else None
 
 
-async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, holder=False,
-                        reply_author=False, owner_id=None, delivery=False):
+async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, mention=True,
+                        holder=False, reply_author=False, holder_owner_id=None,
+                        reply_owner_id=None, delivery=False):
+    mention_sql = """(
+        %(mention)s
+        AND EXISTS (
+            SELECT 1 FROM board_mentions m WHERE m.thread_id=b.id AND m.post_id=p.id
+              AND m.target=%(target)s AND m.recipient_person_id=owner.id
+        )
+        AND (
+            NOT p.is_human
+            OR r.id IS NULL
+            OR r.actor<>%(target)s
+            OR EXISTS (
+                SELECT 1 FROM tokens tok
+                WHERE tok.id=r.token_id AND tok.person_id=owner.id
+                  AND tok.agent_key=%(agent)s AND tok.revoked_at IS NULL
+                  AND tok.scopes=ARRAY['agent']::text[]
+            )
+        )
+    )"""
+    holder_sql = """(
+        %(holder)s
+        AND (%(holder_owner_id)s::bigint IS NULL OR owner.id=%(holder_owner_id)s)
+        AND (p.is_human OR p.kind IN ('question','answer','decision','handoff'))
+        AND (p.actor<>'illo' OR p.kind IN ('answer','decision'))
+        AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=b.task_id AND t.holder=%(target)s)
+    )"""
+    reply_sql = """(
+        %(reply_author)s
+        AND (%(reply_owner_id)s::bigint IS NULL OR owner.id=%(reply_owner_id)s)
+        AND r.id IS NOT NULL AND r.id<p.id
+        AND r.actor=%(target)s AND NOT r.is_human
+        AND r.person_id=owner.id AND r.token_id IS NOT NULL
+        AND EXISTS (
+            SELECT 1 FROM tokens tok
+            WHERE tok.id=r.token_id AND tok.person_id=owner.id
+              AND tok.agent_key=%(agent)s AND tok.revoked_at IS NULL
+              AND tok.scopes=ARRAY['agent']::text[]
+        )
+        AND (
+            (r.kind='question' AND p.kind='answer')
+            OR (
+                r.kind='decision_needed' AND p.kind='decision'
+                AND (p.is_human OR (p.actor='illo' AND p.provenance->>'via'='rule'))
+                AND EXISTS (SELECT 1 FROM asks a WHERE a.id=r.ask_id AND a.state<>'cancelled')
+            )
+        )
+    )"""
     post = await one(conn, f"""
         SELECT p.id,p.kind,p.at,p.actor,p.is_human,p.person_id,p.token_id,p.provenance,p.mentions,
             owner.id AS owner_id,
             r.actor AS reply_actor,
+            {mention_sql} AS mention_ok,
+            {holder_sql} AS holder_ok,
+            {reply_sql} AS reply_ok,
             EXISTS (
                 SELECT 1 FROM tokens tok WHERE tok.person_id=owner.id AND tok.agent_key=%(agent)s
                   AND tok.revoked_at IS NULL AND tok.scopes=ARRAY['agent']::text[]
@@ -151,35 +220,13 @@ async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, h
         JOIN people owner ON owner.key=%(owner)s AND owner.active
         LEFT JOIN board_posts r ON r.thread_id=p.thread_id AND r.id=p.reply_to_post_id
         WHERE b.id=%(thread_id)s AND p.id=%(post_id)s AND b.state='open'
-          AND p.actor<>%(target)s AND (%(owner_id)s::bigint IS NULL OR owner.id=%(owner_id)s)
-          AND (
-              EXISTS (
-                  SELECT 1 FROM board_mentions m WHERE m.thread_id=b.id AND m.post_id=p.id
-                    AND m.target=%(target)s AND m.recipient_person_id=owner.id
-              ) OR (
-                  %(holder)s
-                  AND (p.is_human OR p.kind IN ('question','answer','decision','handoff'))
-                  AND (p.actor<>'illo' OR p.kind IN ('answer','decision'))
-                  AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=b.task_id AND t.holder=%(target)s)
-              ) OR (
-                  %(reply_author)s
-                  AND r.id IS NOT NULL AND r.id<p.id
-                  AND r.actor=%(target)s AND NOT r.is_human
-                  AND r.person_id=owner.id AND r.token_id IS NOT NULL
-                  AND (
-                      (r.kind='question' AND p.kind='answer')
-                      OR (
-                          r.kind='decision_needed' AND p.kind='decision'
-                          AND (p.is_human OR (p.actor='illo' AND p.provenance->>'via'='rule'))
-                          AND EXISTS (SELECT 1 FROM asks a WHERE a.id=r.ask_id AND a.state<>'cancelled')
-                      )
-                  )
-              )
-          )
+          AND p.actor<>%(target)s
+          AND ({mention_sql} OR {holder_sql} OR {reply_sql})
           AND {board.visible_to("owner.id")}
     """, {"thread_id": thread_id, "post_id": post_id, "target": target,
-          "owner": agent.owner, "agent": agent.key, "holder": holder,
-          "reply_author": reply_author, "owner_id": owner_id})
+          "owner": agent.owner, "agent": agent.key, "mention": mention,
+          "holder": holder, "reply_author": reply_author,
+          "holder_owner_id": holder_owner_id, "reply_owner_id": reply_owner_id})
     if not post:
         return None
     if post["actor"] == "illo":
@@ -200,44 +247,144 @@ async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, h
                     or not await episodes.is_pending(conn, episode)
                     or not await acl.target_ok(conn, workspace, thread, target, await packet.asker_post(conn, episode))):
                 return None
-    elif reply_author and not post["agent_active"]:
-        return None
     return post
+
+
+def _entry_payload(visible, *, target, headstart=False):
+    if headstart:
+        return {"headstart": True}
+    payload = {}
+    if visible["holder_ok"]:
+        payload["holder_owner_id"] = visible["owner_id"]
+    if visible["reply_ok"]:
+        payload["reply_owner_id"] = visible["owner_id"]
+    if visible["mention_ok"]:
+        if visible["is_human"] and visible.get("reply_actor") == target:
+            payload["reply_mention"] = True
+        elif payload:
+            payload["mention"] = True
+    return payload
+
+
+def _decode_candidate(meta):
+    holder_owner_id = meta.get("holder_owner_id")
+    reply_owner_id = meta.get("reply_owner_id")
+    holder = holder_owner_id is not None
+    reply_author = reply_owner_id is not None
+    mention = bool(meta.get("mention") or meta.get("reply_mention")) or (not holder and not reply_author)
+    return {
+        "mention": mention,
+        "holder": holder,
+        "reply_author": reply_author,
+        "holder_owner_id": holder_owner_id,
+        "reply_owner_id": reply_owner_id,
+    }
+
+
+def _candidate_buckets(meta):
+    buckets = set()
+    if meta.get("holder_owner_id") is not None:
+        buckets.add("holder")
+    if meta.get("reply_owner_id") is not None:
+        buckets.add("reply_author")
+    if meta.get("reply_mention"):
+        buckets.add("reply_mention")
+    elif meta.get("mention") or not buckets:
+        buckets.add("mention")
+    return buckets
+
+
+def _covered_by(buckets):
+    covered = set(buckets)
+    if "mention" in covered:
+        covered.add("reply_mention")
+    return covered
+
+
+def _merge_coalesced_payload(old_post_id, old_payload, new_payload):
+    primary_old = {k: v for k, v in (old_payload or {}).items() if k != "coalesced"}
+    candidates = [(old_post_id, primary_old)]
+    for item in (old_payload or {}).get("coalesced") or ():
+        if isinstance(item, dict) and isinstance(item.get("post_id"), int):
+            candidates.append((item["post_id"], {k: v for k, v in item.items() if k != "post_id"}))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    covered = _covered_by(_candidate_buckets(new_payload))
+    retained = []
+    seen_posts = set()
+    for pid, meta in candidates:
+        if pid in seen_posts:
+            continue
+        seen_posts.add(pid)
+        buckets = _candidate_buckets(meta)
+        if buckets - covered:
+            entry = {"post_id": pid, **meta}
+            if not meta:
+                entry["mention"] = True
+            retained.append(entry)
+            covered |= _covered_by(buckets)
+            if len(retained) >= 4:
+                break
+    merged = dict(new_payload)
+    if retained:
+        merged["coalesced"] = retained
+    return merged
 
 
 async def _enqueue_agent_wake(conn, *, thread_id, post_id, target_kind, target_ref, payload, coalesce=True):
     if coalesce:
-        updated = await one(conn, """
-            WITH pending AS (
-                SELECT id FROM board_wakes
-                WHERE thread_id=%s AND target_kind=%s AND target_ref=%s
-                  AND finished_at IS NULL
-                  AND (lease_until IS NULL OR lease_until<now())
-                  AND post_id<%s
-                ORDER BY post_id DESC, id DESC
-                FOR UPDATE SKIP LOCKED
-                LIMIT 1
-            )
-            UPDATE board_wakes w
-            SET post_id=%s, payload=%s,
-                due_at=LEAST(w.due_at, now()),
-                attempts=0, lease_id=NULL, lease_until=NULL, last_error=NULL
-            FROM pending
-            WHERE w.id=pending.id
-              AND NOT EXISTS (
-                  SELECT 1 FROM board_wakes existing
-                  WHERE existing.post_id=%s AND existing.target_kind=%s AND existing.target_ref=%s
-              )
-            RETURNING w.id
-        """, (thread_id, target_kind, target_ref, post_id,
-              post_id, Jsonb(payload),
-              post_id, target_kind, target_ref))
-        if updated:
-            return
+        pending = await one(conn, """
+            SELECT id,post_id,payload,attempts,lease_until FROM board_wakes
+            WHERE thread_id=%s AND target_kind=%s AND target_ref=%s
+              AND finished_at IS NULL
+              AND (lease_until IS NULL OR lease_until<now())
+              AND NOT COALESCE((payload->>'headstart')::boolean, false)
+              AND post_id<%s
+            ORDER BY post_id DESC, id DESC
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+        """, (thread_id, target_kind, target_ref, post_id))
+        if pending:
+            merged = _merge_coalesced_payload(pending["post_id"], pending["payload"], payload)
+            if pending["attempts"] == 0 and pending["lease_until"] is None:
+                updated = await one(conn, """
+                    UPDATE board_wakes
+                    SET post_id=%s, payload=%s,
+                        due_at=LEAST(due_at, now()),
+                        lease_id=NULL, lease_until=NULL, last_error=NULL
+                    WHERE id=%s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM board_wakes existing
+                          WHERE existing.post_id=%s AND existing.target_kind=%s AND existing.target_ref=%s
+                      )
+                    RETURNING id
+                """, (post_id, Jsonb(merged), pending["id"], post_id, target_kind, target_ref))
+                if updated:
+                    return
+            else:
+                inserted = await one(conn, """
+                    INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,payload)
+                    VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id
+                """, (thread_id, post_id, target_kind, target_ref, Jsonb(merged)))
+                if inserted:
+                    await conn.execute("""
+                        UPDATE board_wakes
+                        SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
+                        WHERE id=%s
+                    """, (SUPERSEDED, pending["id"]))
+                return
     await conn.execute("""
         INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,payload)
         VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
     """, (thread_id, post_id, target_kind, target_ref, Jsonb(payload)))
+
+
+async def _mark_turn_cap_stalled(conn, thread_id):
+    await conn.execute("""
+        UPDATE board_threads
+        SET stalled_reason='turn_cap', stalled_at=updated_at
+        WHERE id=%s AND stalled_reason IS NULL
+    """, (thread_id,))
 
 
 async def enqueue_for_post(conn, workspace, *, thread, post, prior_pending_post_id=None,
@@ -247,68 +394,77 @@ async def enqueue_for_post(conn, workspace, *, thread, post, prior_pending_post_
     if not config.enabled or thread["state"] != "open":
         return
     thread_id = thread["id"]
+    at_cap = (not _resets_turn_cap(post)
+              and (thread.get("consecutive_agent_posts") or 0) >= config.max_consecutive_agent_posts)
+    suppressed = False
+
     if config.wake_github and (post["actor"] != "illo" or _illo_resolution(post)) and thread["visibility"] == "team":
         episode = await _episode(conn, thread_id, post, prior_pending_post_id, prior_turn_cap_at)
         if episode and (current := await _github_thread(conn, thread_id)):
             ticket = _ticket(workspace, current["ticket_url"])
             if ticket and _github_assignees(workspace, ticket[0]):
-                await conn.execute("""
-                    INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,episode_key)
-                    VALUES (%s,%s,'github_issue',%s,%s) ON CONFLICT DO NOTHING
-                """, (thread_id, post["id"], current["ticket_url"], episode))
-    if not config.wake_webhooks:
-        return
-    if (not post["is_human"] and post["actor"] != "illo"
-            and (thread.get("consecutive_agent_posts") or 0) >= config.max_consecutive_agent_posts):
-        return
-    targets = dict.fromkeys(post["mentions"], "mention")
-    coalesce = True
-    if post["actor"] == "illo":
-        if _illo_resolution(post):
+                if at_cap:
+                    suppressed = True
+                else:
+                    await conn.execute("""
+                        INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,episode_key)
+                        VALUES (%s,%s,'github_issue',%s,%s) ON CONFLICT DO NOTHING
+                    """, (thread_id, post["id"], current["ticket_url"], episode))
+
+    if config.wake_webhooks:
+        targets: dict[str, set[str]] = {}
+        for mention in post["mentions"]:
+            targets.setdefault(mention, set()).add("mention")
+        headstart = False
+        valid_agent_post = True
+        if post["actor"] == "illo":
+            if _illo_resolution(post):
+                if reply_target := await _reply_author_target(conn, thread_id, post):
+                    targets.setdefault(reply_target, set()).add("reply_author")
+                if thread["task_id"] is not None or thread["ticket_url"]:
+                    task = await one(conn, """
+                        SELECT t.holder FROM board_threads b JOIN tasks t ON t.id=b.task_id WHERE b.id=%s
+                    """, (thread_id,))
+                    if task and task["holder"]:
+                        targets.setdefault(task["holder"], set()).add("holder")
+            else:
+                mentions = post["mentions"]
+                if (len(mentions) != 1
+                        or (headstart_target is not None and mentions[0] != headstart_target)
+                        or not _headstart(post, mentions[0])):
+                    valid_agent_post = False
+                else:
+                    headstart = True
+        else:
             if reply_target := await _reply_author_target(conn, thread_id, post):
-                targets.setdefault(reply_target, "reply_author")
-            if thread["task_id"] is not None or thread["ticket_url"]:
+                targets.setdefault(reply_target, set()).add("reply_author")
+            if ((post["is_human"] or post["kind"] in HOLDER_ACTIONABLE_KINDS)
+                    and (thread["task_id"] is not None or thread["ticket_url"])):
                 task = await one(conn, """
                     SELECT t.holder FROM board_threads b JOIN tasks t ON t.id=b.task_id WHERE b.id=%s
                 """, (thread_id,))
                 if task and task["holder"]:
-                    targets.setdefault(task["holder"], "holder")
-        else:
-            mentions = post["mentions"]
-            if len(mentions) != 1 or (headstart_target is not None and mentions[0] != headstart_target):
-                return
-            if not _headstart(post, mentions[0]):
-                return
-            coalesce = False
-    else:
-        if reply_target := await _reply_author_target(conn, thread_id, post):
-            targets.setdefault(reply_target, "reply_author")
-        if ((post["is_human"] or post["kind"] in HOLDER_ACTIONABLE_KINDS)
-                and (thread["task_id"] is not None or thread["ticket_url"])):
-            task = await one(conn, """
-                SELECT t.holder FROM board_threads b JOIN tasks t ON t.id=b.task_id WHERE b.id=%s
-            """, (thread_id,))
-            if task and task["holder"]:
-                targets.setdefault(task["holder"], "holder")
-    for target, reason in targets.items():
-        agent = _webhook_agent(workspace, target)
-        holder = reason == "holder"
-        reply_author = reason == "reply_author"
-        if agent and (visible := await _webhook_post(
-            conn, workspace, thread_id, post["id"], target, agent,
-            holder=holder, reply_author=reply_author,
-        )):
-            if holder:
-                payload = {"holder_owner_id": visible["owner_id"]}
-            elif reply_author:
-                payload = {"reply_owner_id": visible["owner_id"]}
-            else:
-                payload = {}
-            await _enqueue_agent_wake(
-                conn, thread_id=thread_id, post_id=post["id"],
-                target_kind="webhook", target_ref=target, payload=payload,
-                coalesce=coalesce,
-            )
+                    targets.setdefault(task["holder"], set()).add("holder")
+        if valid_agent_post:
+            for target, reasons in targets.items():
+                agent = _webhook_agent(workspace, target)
+                if agent and (visible := await _webhook_post(
+                    conn, workspace, thread_id, post["id"], target, agent,
+                    mention="mention" in reasons,
+                    holder="holder" in reasons,
+                    reply_author="reply_author" in reasons,
+                )):
+                    if at_cap:
+                        suppressed = True
+                        continue
+                    payload = _entry_payload(visible, target=target, headstart=headstart)
+                    await _enqueue_agent_wake(
+                        conn, thread_id=thread_id, post_id=post["id"],
+                        target_kind="webhook", target_ref=target, payload=payload,
+                        coalesce=not headstart,
+                    )
+    if suppressed:
+        await _mark_turn_cap_stalled(conn, thread_id)
 
 
 async def _claim(ctx):
@@ -413,17 +569,20 @@ async def _deliver_webhook(ctx, wake):
         return THREAD_UNAVAILABLE
     board_wake = agent.effective_board_wake()
     secret = None
-    holder_owner_id = wake["payload"].get("holder_owner_id")
-    reply_owner_id = wake["payload"].get("reply_owner_id")
-    owner_id = holder_owner_id if holder_owner_id is not None else reply_owner_id
+    primary_meta = {k: v for k, v in wake["payload"].items() if k != "coalesced"}
+    candidates = [(wake["post_id"], primary_meta)]
+    for item in wake["payload"].get("coalesced") or ():
+        if isinstance(item, dict) and isinstance(item.get("post_id"), int):
+            candidates.append((item["post_id"], {k: v for k, v in item.items() if k != "post_id"}))
     async with ctx.pool.connection() as conn:
-        post = await _webhook_post(
-            conn, workspace, wake["thread_id"], wake["post_id"], wake["target_ref"], agent,
-            holder=holder_owner_id is not None,
-            reply_author=reply_owner_id is not None,
-            owner_id=owner_id,
-            delivery=True,
-        )
+        post = None
+        for cand_post_id, cand_meta in candidates:
+            post = await _webhook_post(
+                conn, workspace, wake["thread_id"], cand_post_id, wake["target_ref"], agent,
+                **_decode_candidate(cand_meta), delivery=True,
+            )
+            if post:
+                break
         if not post:
             return THREAD_UNAVAILABLE
         if board_wake.secret:

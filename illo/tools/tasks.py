@@ -134,7 +134,7 @@ async def lists(ctx, args):
     entries = ledger.visible_lists(ctx.app.workspace, viewer)
     if args.get("key"):
         entries = [ledger.list_config(ctx.app.workspace, args["key"], viewer)]
-    return {"agents": [agent.model_dump() for agent in ctx.app.workspace.agents],
+    return {"agents": [agent.public_summary() for agent in ctx.app.workspace.agents],
             "lists": [entry.model_dump(exclude={"path"} | (set() if args.get("key") else {"body"})) for entry in entries]}
 
 

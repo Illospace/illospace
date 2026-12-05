@@ -579,8 +579,9 @@ class BoardWakeConfig(Model):
         if self.type == "webhook":
             if self.url is None:
                 raise ValueError("Webhook board wake requires a url")
-            if self.url.scheme != "https" or self.url.username or self.url.password:
-                raise ValueError("Use an HTTPS address without credentials")
+            if (self.url.scheme != "https" or self.url.username or self.url.password
+                    or self.url.fragment is not None or "#" in str(self.url)):
+                raise ValueError("Use an HTTPS address without credentials or fragments")
         elif self.url is not None or self.secret is not None:
             raise ValueError("Only webhook board wakes accept url or secret")
         return self
@@ -608,6 +609,17 @@ class Agent(Model):
         if self.board_wake is not None:
             return self.board_wake
         return self.wake
+
+    def public_summary(self) -> dict:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "owner": self.owner,
+            "kind": self.kind,
+            "good_at": self.good_at,
+            "wake": {"type": self.wake.type},
+            "board_wake": {"type": self.effective_board_wake().type},
+        }
 
     def can_act_for_owner(self) -> bool:
         if self.acts_for_owner is not None:
