@@ -20,6 +20,7 @@ MAX_ATTEMPTS = 3
 POLL_MAX_AGE = timedelta(hours=24)
 POLL_THREADS = 200
 POLL_CHECKS = 200
+POLL_EXPIRY_EVERY_S = 60
 APP_REQUIRED = "Board GitHub wakes need the GitHub App."
 THREAD_UNAVAILABLE = "The thread no longer permits this wake."
 STALE_WAKE = "The wake expired after 24 hours."
@@ -698,7 +699,14 @@ async def run_once(ctx):
 
 async def expire_poll_wakes(ctx):
     """Finish waiting poll wakes older than 24 hours, for agents that stopped pulling."""
+    # Run at most once a minute, and only where poll rows can exist.
+    now = time.monotonic()
+    if now - getattr(ctx, "poll_expiry_at", float("-inf")) < POLL_EXPIRY_EVERY_S:
+        return
+    ctx.poll_expiry_at = now
     async with ctx.pool.connection() as conn:
+        if not await one(conn, "SELECT 1 FROM board_wakes WHERE target_kind='poll' AND finished_at IS NULL LIMIT 1"):
+            return
         await conn.execute("""
             UPDATE board_wakes SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL,
                 last_error=%s
