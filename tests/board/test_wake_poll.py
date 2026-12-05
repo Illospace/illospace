@@ -461,3 +461,27 @@ async def test_coordinator_presence_for_a_poll_agent_needs_the_heartbeat(wake_ct
     assert await collector.call("board_wake_pull") == {"wakes": []}
     row = await build_row()
     assert row["online"] is True and row["wakeable"] is True
+
+
+async def test_a_post_during_a_delivery_keeps_its_own_due_time(wake_ctx, poll):  # noqa: F811
+    _, collector, studio = await poll()
+    first = await studio.call("board_post", {"title": "One", "text": "a", "mentions": [BUILD]})
+    [notice] = (await collector.call("board_wake_pull"))["wakes"]
+    later = await studio.call("board_post", {"thread_id": first["thread_id"], "text": "b", "mentions": [BUILD]})
+    rows = {r["post_id"]: r for r in await outbox(wake_ctx)}
+    assert rows[later["post_id"]]["due_at"] < rows[first["post_id"]]["due_at"]
+    assert await collector.call("board_wake_ack", {"wake_ids": [notice["wake_id"]]}) == {"acked": 1}
+    [again] = (await collector.call("board_wake_pull"))["wakes"]
+    assert again["post_id"] == later["post_id"]
+
+
+async def test_maintenance_expires_old_waiting_poll_rows(wake_ctx, poll):  # noqa: F811
+    _, _, studio = await poll()
+    old = await studio.call("board_post", {"title": "Old", "text": "a", "mentions": [BUILD]})
+    fresh = await studio.call("board_post", {"title": "Fresh", "text": "b", "mentions": [BUILD]})
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE board_posts SET at=now()-interval '25 hours' WHERE id=%s", (old["post_id"],))
+    await wake.drain(wake_ctx)
+    rows = {r["post_id"]: r for r in await outbox(wake_ctx)}
+    assert rows[old["post_id"]]["finished_at"] and rows[old["post_id"]]["last_error"] == wake.STALE_WAKE
+    assert rows[fresh["post_id"]]["finished_at"] is None

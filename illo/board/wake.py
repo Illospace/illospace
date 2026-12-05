@@ -696,8 +696,26 @@ async def run_once(ctx):
     return True
 
 
+async def expire_poll_wakes(ctx):
+    """Finish waiting poll wakes older than 24 hours, for agents that stopped pulling."""
+    async with ctx.pool.connection() as conn:
+        await conn.execute("""
+            UPDATE board_wakes SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL,
+                last_error=%s
+            WHERE id IN (
+                SELECT w.id FROM board_wakes w JOIN board_posts p ON p.id=w.post_id
+                WHERE w.target_kind='poll' AND w.finished_at IS NULL
+                  AND (w.lease_until IS NULL OR w.lease_until<clock_timestamp())
+                  AND p.at<clock_timestamp()-%s
+                ORDER BY w.id LIMIT 100
+                FOR UPDATE OF w SKIP LOCKED
+            )
+        """, (STALE_WAKE, POLL_MAX_AGE))
+
+
 async def drain(ctx):
     """Process up to 50 due wakes without holding a batch of leases."""
+    await expire_poll_wakes(ctx)
     for _ in range(50):
         if not await run_once(ctx):
             break
@@ -807,19 +825,21 @@ async def pull_wakes(conn, *, workspace, token, limit=20):
             picked.append((row, post))
     if not picked:
         return {"wakes": []}
-    # Start every lease after the selection work, so no lease expires before the reply.
+    # A retry goes to the back of the queue: the delivered post and the older posts it covers
+    # are due again only when the lease ends. A newer post keeps its own due time.
+    for row, _ in picked:
+        await conn.execute("""
+            UPDATE board_wakes SET due_at=GREATEST(due_at, clock_timestamp()+interval '60 seconds')
+            WHERE thread_id=%s AND target_kind='poll' AND target_ref=%s AND finished_at IS NULL
+              AND post_id<=%s
+        """, (row["thread_id"], target, row["post_id"]))
+    # The lease is the last write, so all earlier work happens before its clock starts.
     lease_id = f"tok:{int(current['id'])}:{uuid4().hex}"
-    leased = await one(conn, """
+    await conn.execute("""
         UPDATE board_wakes
         SET attempts=attempts+1, lease_id=%s, lease_until=clock_timestamp()+interval '60 seconds'
         WHERE id=ANY(%s)
-        RETURNING lease_until
     """, (lease_id, [row["id"] for row, _ in picked]))
-    # A retry goes to the back of the queue: the thread is due again only when the lease ends.
-    await conn.execute("""
-        UPDATE board_wakes SET due_at=GREATEST(due_at, %s)
-        WHERE thread_id=ANY(%s) AND target_kind='poll' AND target_ref=%s AND finished_at IS NULL
-    """, (leased["lease_until"], [row["thread_id"] for row, _ in picked], target))
     return {"wakes": [{
         "wake_id": row["id"],
         "event": "board.wake",
@@ -833,7 +853,7 @@ async def pull_wakes(conn, *, workspace, token, limit=20):
 
 async def ack_wakes(conn, *, workspace, token, wake_ids):
     """Acknowledge leased poll wakes for the token's bound agent without changing board_ack."""
-    current, agent = await _poll_caller(conn, workspace, token)
+    current, agent = await _poll_caller(conn, workspace, token, lock=True)
     ids = list(dict.fromkeys(wake_ids))
     if not ids:
         return {"acked": 0}
