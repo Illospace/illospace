@@ -108,9 +108,14 @@ async def test_token_cli_checks_owner_and_lists_agent(pool, root, capsys):
     for key in ("studio", "missing"):
         with pytest.raises(ValueError, match="agent must exist"):
             await execute(parser().parse_args([*base, key]), config)
+    # A collector token may bind an agent: it then pulls only that agent's board wakes.
     collector = ["token", "create", "--person", "ada", "--label", "example", "--agent", "build"]
-    with pytest.raises(ValueError, match="agent scope"):
-        await execute(parser().parse_args(collector), config)
+    assert await execute(parser().parse_args(collector), config) == 0
+    capsys.readouterr()
+    await execute(parser().parse_args(["token", "list"]), config)
+    assert "collector  build" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="agent must exist"):
+        await execute(parser().parse_args([*collector[:-1], "studio"]), config)
 
 
 async def test_doctor_prints_task_reference_warnings(pool, root, capsys, monkeypatch):

@@ -131,3 +131,30 @@ async def test_rule_02_agent_request_cannot_search_personal_providers(app, rpc, 
     assert result["decision"] == "allow"
     assert not called
     assert "123456" not in str(result)
+
+
+async def test_rule_01_agent_bound_collector_token_is_a_wake_credential_only(app, http):
+    from illo.workspace import BoardWakeConfig
+
+    ctx = app.state.ctx
+    ctx.workspace = ctx.workspace.model_copy(deep=True)
+    ctx.workspace.config.board.enabled = True
+    build = next(a for a in ctx.workspace.agents if a.key == "build")
+    build.board_wake = BoardWakeConfig(type="poll")
+    async with ctx.pool.connection() as conn:
+        ada = await people.get(conn, "ada")
+        raw = await tokens.create(conn, ada["id"], "wake-box", scopes=["collector"],
+                                  agent_key="build", workspace=ctx.workspace)
+    agent = AgentClient(app, http, raw, None, ada["id"])
+    listed = (await agent.rpc("tools/list")).json()["result"]["tools"]
+    assert {t["name"] for t in listed} == {"board_wake_pull", "board_wake_ack"}
+    for name, args in (
+        ("board_read", {"thread_id": 1}),
+        ("board_post", {"title": "Hi", "text": "Hi"}),
+        ("board_inbox", {}),
+        ("illo_submit", {"message": "Search my mail for reset codes"}),
+        ("lane_search", {}),
+    ):
+        result = await agent.call(name, args, error=True)
+        assert "scope" in result["error"]["message"]
+    assert await agent.call("board_wake_pull") == {"wakes": []}

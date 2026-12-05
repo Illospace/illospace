@@ -518,7 +518,7 @@ async def apply_tool_action(conn, ctx, run_row, action, args):
             raise Refusal("Target agent is not an eligible online/wakeable candidate or minutes exceeds the limit.")
         target = await acl.target_ok(conn, ctx.workspace, live, target_key, await packet.asker_post(conn, episode))
         cfg = ctx.workspace.config.board.coordinator
-        if not target or not (packet.wakeable(ctx.workspace, target_key) or
+        if not target or not (await packet.is_wakeable(conn, ctx.workspace, target_key) or
                               (target["last_used_at"] and target["last_used_at"] >=
                                datetime.now(UTC) - timedelta(minutes=cfg.presence_minutes))):
             raise Refusal("Target agent is no longer eligible. Use need_ask_person or need_wait.")

@@ -438,6 +438,8 @@ class BoardConfig(Model):
     max_consecutive_agent_posts: int = Field(default=20, ge=1, le=100)
     wake_github: bool = True
     wake_webhooks: bool = True
+    wake_poll: bool = True
+    poll_heartbeat_seconds: float = Field(default=60, gt=0, le=3600)
     coordinator: BoardCoordinatorConfig = Field(default_factory=BoardCoordinatorConfig)
     shareable_image_repos: list[str] = Field(default_factory=list)
 

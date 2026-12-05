@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from illo.board import wake as board_wake
 from illo.ledger import board
 from illo.tasks.pages import outside
 
@@ -82,6 +83,14 @@ class Resolve(Arguments):
     summary: str = Field(default="", max_length=16000)
 
 
+class WakePull(Arguments):
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class WakeAck(Arguments):
+    wake_ids: list[Id] = Field(min_length=1, max_length=50)
+
+
 async def handle(action, ctx, args):
     return await action(ctx.conn, workspace=ctx.app.workspace, token=ctx.token, **args)
 
@@ -137,8 +146,15 @@ def tools(factory):
             ("board_resolve", Resolve, board.resolve, "write_internal",
              "Resolve or archive a thread after its decisions have answers. Set state to open to "
              "reopen a resolved thread."),
+            ("board_wake_pull", WakePull, board_wake.pull_wakes, "write_internal",
+             "Lease due opaque board wake notices for the token's bound poll agent and record its "
+             "heartbeat. Returns only wake, thread, and post metadata without titles or text."),
+            ("board_wake_ack", WakeAck, board_wake.ack_wakes, "write_internal",
+             "Acknowledge delivered board wake notices by wake_id for the token's bound poll agent "
+             "without changing board_ack mention read state."),
         )
     ]
 
 
 NAMES = frozenset({"board_inbox", "board_read", "board_post", "board_ack", "board_resolve"})
+WAKE_NAMES = frozenset({"board_wake_pull", "board_wake_ack"})

@@ -4,7 +4,7 @@ import asyncio
 import hmac
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -13,12 +13,15 @@ from psycopg.types.json import Jsonb
 from illo.connectors import github_tasks
 from illo.connectors.github_client import GitHubAppRequired, GitHubError
 from illo.connectors.wake_http import load_wake_secret, post_webhook
-from illo.db import one
+from illo.db import all_rows, one
 from illo.ledger import board, sensors
 
 MAX_ATTEMPTS = 3
+POLL_MAX_AGE = timedelta(hours=24)
 APP_REQUIRED = "Board GitHub wakes need the GitHub App."
 THREAD_UNAVAILABLE = "The thread no longer permits this wake."
+STALE_WAKE = "The wake expired after 24 hours."
+ALREADY_ACKED = "The board mention was already acknowledged."
 
 
 class RetryWake(RuntimeError):
@@ -130,6 +133,19 @@ def _webhook_agent(workspace, target):
                  and agent.effective_board_wake().type == "webhook"), None)
 
 
+def _direct_wake_agent(workspace, target):
+    config = workspace.config.board
+    for agent in workspace.agents:
+        if f"agent:{agent.key}" != target:
+            continue
+        board_wake = agent.effective_board_wake()
+        if board_wake.type == "webhook" and config.wake_webhooks:
+            return agent, "webhook"
+        if board_wake.type == "poll" and config.wake_poll:
+            return agent, "poll"
+    return None
+
+
 async def _reply_author_target(conn, thread_id, post):
     reply_id = post.get("reply_to_post_id")
     reply_kind = {"answer": "question", "decision": "decision_needed"}.get(post["kind"])
@@ -157,7 +173,7 @@ async def _reply_author_target(conn, thread_id, post):
     return replied["actor"] if replied else None
 
 
-async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, mention=True,
+async def _agent_wake_post(conn, workspace, thread_id, post_id, target, agent, *, mention=True,
                         holder=False, reply_author=False, holder_owner_id=None,
                         reply_owner_id=None, delivery=False):
     mention_sql = """(
@@ -288,6 +304,8 @@ def _decode_candidate(meta):
 
 
 def _candidate_buckets(meta):
+    if meta.get("headstart"):
+        return {"headstart"}
     buckets = set()
     tok = meta.get("reply_token_id")
     if meta.get("holder_owner_id") is not None:
@@ -299,6 +317,16 @@ def _candidate_buckets(meta):
     elif meta.get("mention") or not buckets:
         buckets.add("mention")
     return buckets
+
+
+def _row_candidates(row):
+    payload = row["payload"] or {}
+    primary_meta = {k: v for k, v in payload.items() if k != "coalesced"}
+    candidates = [(row["post_id"], primary_meta)]
+    for item in payload.get("coalesced") or ():
+        if isinstance(item, dict) and isinstance(item.get("post_id"), int):
+            candidates.append((item["post_id"], {k: v for k, v in item.items() if k != "post_id"}))
+    return candidates
 
 
 def _is_covered(buckets, covered):
@@ -428,7 +456,7 @@ async def enqueue_for_post(conn, workspace, *, thread, post, prior_pending_post_
                         VALUES (%s,%s,'github_issue',%s,%s) ON CONFLICT DO NOTHING
                     """, (thread_id, post["id"], current["ticket_url"], episode))
 
-    if config.wake_webhooks:
+    if config.wake_webhooks or config.wake_poll:
         targets: dict[str, set[str]] = {}
         for mention in post["mentions"]:
             targets.setdefault(mention, set()).add("mention")
@@ -464,20 +492,23 @@ async def enqueue_for_post(conn, workspace, *, thread, post, prior_pending_post_
                     targets.setdefault(task["holder"], set()).add("holder")
         if valid_agent_post:
             for target, reasons in targets.items():
-                agent = _webhook_agent(workspace, target)
-                if agent and (visible := await _webhook_post(
+                match = _direct_wake_agent(workspace, target)
+                if not match:
+                    continue
+                agent, target_kind = match
+                if visible := await _agent_wake_post(
                     conn, workspace, thread_id, post["id"], target, agent,
                     mention="mention" in reasons,
                     holder="holder" in reasons,
                     reply_author="reply_author" in reasons,
-                )):
+                ):
                     if at_cap:
                         suppressed = True
                         continue
                     payload = _entry_payload(visible, target=target, headstart=headstart)
                     await _enqueue_agent_wake(
                         conn, thread_id=thread_id, post_id=post["id"],
-                        target_kind="webhook", target_ref=target, payload=payload,
+                        target_kind=target_kind, target_ref=target, payload=payload,
                         coalesce=not headstart,
                     )
     if suppressed:
@@ -492,7 +523,8 @@ async def _claim(ctx):
         return await one(conn, """
             WITH due AS (
                 SELECT id,attempts FROM board_wakes
-                WHERE finished_at IS NULL AND due_at<=now()
+                WHERE target_kind IN ('github_issue', 'webhook')
+                  AND finished_at IS NULL AND due_at<=now()
                   AND (lease_until IS NULL OR lease_until<now())
                 ORDER BY due_at,id FOR UPDATE SKIP LOCKED LIMIT 1
             )
@@ -586,15 +618,11 @@ async def _deliver_webhook(ctx, wake):
         return THREAD_UNAVAILABLE
     board_wake = agent.effective_board_wake()
     secret = None
-    primary_meta = {k: v for k, v in wake["payload"].items() if k != "coalesced"}
-    candidates = [(wake["post_id"], primary_meta)]
-    for item in wake["payload"].get("coalesced") or ():
-        if isinstance(item, dict) and isinstance(item.get("post_id"), int):
-            candidates.append((item["post_id"], {k: v for k, v in item.items() if k != "post_id"}))
+    candidates = _row_candidates(wake)
     async with ctx.pool.connection() as conn:
         post = None
         for cand_post_id, cand_meta in candidates:
-            post = await _webhook_post(
+            post = await _agent_wake_post(
                 conn, workspace, wake["thread_id"], cand_post_id, wake["target_ref"], agent,
                 **_decode_candidate(cand_meta), delivery=True,
             )
@@ -640,9 +668,15 @@ async def run_once(ctx):
     if wake["exhausted"]:
         await _finish(ctx, wake, "The last wake attempt ended without a receipt.")
         return True
+    if wake["target_kind"] == "github_issue":
+        deliver = _deliver_github
+    elif wake["target_kind"] == "webhook":
+        deliver = _deliver_webhook
+    else:
+        await _finish(ctx, wake, "Unsupported push wake target.")
+        return True
     try:
         async with asyncio.timeout(50):
-            deliver = _deliver_github if wake["target_kind"] == "github_issue" else _deliver_webhook
             error = await deliver(ctx, wake)
     except GitHubAppRequired:
         await _finish(ctx, wake, APP_REQUIRED, app_required=True)
@@ -664,3 +698,155 @@ async def drain(ctx):
     for _ in range(50):
         if not await run_once(ctx):
             break
+
+
+async def _poll_caller(conn, workspace, token):
+    if not workspace.config.board.enabled or token["scopes"] not in (["collector"], ["agent"]):
+        raise ValueError("This token cannot pull board wakes.")
+    current = await one(conn, """
+        SELECT t.id,t.person_id,t.label,t.scopes,t.agent_key,p.key AS person_key
+        FROM tokens t JOIN people p ON p.id=t.person_id
+        WHERE t.id=%s AND t.person_id=%s AND t.revoked_at IS NULL AND p.active
+    """, (token["id"], token["person_id"]))
+    if not current or current["scopes"] not in (["collector"], ["agent"]) or not current["agent_key"]:
+        raise ValueError("This token cannot pull board wakes.")
+    agent = next((a for a in workspace.agents if a.key == current["agent_key"]), None)
+    if not agent or agent.owner != current["person_key"]:
+        raise ValueError("The agent is missing or has a different owner. Create a new token.")
+    return current, agent
+
+
+async def pull_wakes(conn, *, workspace, token, limit=20):
+    """Lease due opaque poll wakes for the token's bound agent and record its heartbeat."""
+    current, agent = await _poll_caller(conn, workspace, token)
+    if not workspace.config.board.wake_poll or agent.effective_board_wake().type != "poll":
+        return {"wakes": []}
+    detail = json.dumps({"owner": current["person_key"], "label": current["label"][:120]})
+    await sensors.ok(conn, f"board_wake:{agent.key}", detail=detail)
+    target = f"agent:{agent.key}"
+    now = (await one(conn, "SELECT clock_timestamp() AS now"))["now"]
+    cutoff = now - POLL_MAX_AGE
+    rows = await all_rows(conn, """
+        SELECT * FROM board_wakes
+        WHERE target_kind='poll' AND target_ref=%s
+          AND finished_at IS NULL AND due_at<=clock_timestamp()
+          AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+        ORDER BY post_id DESC, id DESC
+        FOR UPDATE SKIP LOCKED
+        LIMIT 200
+    """, (target,))
+    if not rows:
+        return {"wakes": []}
+
+    groups: dict[int, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["thread_id"], []).append(row)
+    ordered_groups = sorted(groups.values(), key=lambda grp: (min(r["due_at"] for r in grp), grp[0]["id"]))
+
+    wakes = []
+    for grp in ordered_groups:
+        if len(wakes) >= limit:
+            break
+        winning_row = None
+        winning_post = None
+        seen_posts: set[int] = set()
+        drop_reason = THREAD_UNAVAILABLE
+        row_reasons: dict[int, str] = {}
+        for row in grp:
+            row_reason = THREAD_UNAVAILABLE
+            for cand_post_id, cand_meta in _row_candidates(row):
+                if cand_post_id in seen_posts:
+                    continue
+                seen_posts.add(cand_post_id)
+                post = await _agent_wake_post(
+                    conn, workspace, row["thread_id"], cand_post_id, target, agent,
+                    **_decode_candidate(cand_meta), delivery=True,
+                )
+                if not post or not post["agent_active"]:
+                    continue
+                if post["at"] < cutoff:
+                    row_reason = STALE_WAKE
+                    drop_reason = STALE_WAKE
+                    continue
+                acked = await one(conn, """
+                    SELECT 1 FROM board_mention_acks
+                    WHERE post_id=%s AND target=%s AND reader_key=%s
+                """, (post["id"], target, target))
+                if acked:
+                    row_reason = ALREADY_ACKED
+                    drop_reason = ALREADY_ACKED
+                    continue
+                winning_row = row
+                winning_post = post
+                break
+            if winning_row is not None:
+                break
+            row_reasons[row["id"]] = row_reason
+
+        if winning_row is None:
+            for row in grp:
+                await conn.execute("""
+                    UPDATE board_wakes
+                    SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
+                    WHERE id=%s
+                """, (row_reasons.get(row["id"], drop_reason), row["id"]))
+            continue
+
+        winning_payload = dict(winning_row["payload"] or {})
+        found_winner = False
+        for row in grp:
+            if row["id"] == winning_row["id"]:
+                found_winner = True
+                continue
+            if not found_winner:
+                await conn.execute("""
+                    UPDATE board_wakes
+                    SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
+                    WHERE id=%s
+                """, (row_reasons.get(row["id"], THREAD_UNAVAILABLE), row["id"]))
+            else:
+                winning_payload = _merge_coalesced_payload(row["post_id"], row["payload"], winning_payload)
+                await conn.execute("""
+                    UPDATE board_wakes
+                    SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=%s
+                    WHERE id=%s
+                """, (SUPERSEDED, row["id"]))
+
+        lease_id = f"tok:{int(current['id'])}:{uuid4().hex}"
+        await conn.execute("""
+            UPDATE board_wakes
+            SET lease_id=%s, lease_until=clock_timestamp()+interval '60 seconds',
+                attempts=attempts+1, payload=%s
+            WHERE id=%s
+        """, (lease_id, Jsonb(winning_payload), winning_row["id"]))
+        wakes.append({
+            "wake_id": winning_row["id"],
+            "event": "board.wake",
+            "target": target,
+            "thread_id": winning_row["thread_id"],
+            "post_id": winning_post["id"],
+            "kind": winning_post["kind"],
+            "at": winning_post["at"].isoformat(),
+        })
+    return {"wakes": wakes}
+
+
+async def ack_wakes(conn, *, workspace, token, wake_ids):
+    """Acknowledge leased poll wakes for the token's bound agent without changing board_ack."""
+    current, agent = await _poll_caller(conn, workspace, token)
+    ids = list(dict.fromkeys(wake_ids))
+    if not ids:
+        return {"acked": 0}
+    target = f"agent:{agent.key}"
+    prefix = f"tok:{int(current['id'])}:%"
+    cursor = await conn.execute("""
+        UPDATE board_wakes
+        SET finished_at=clock_timestamp(), lease_id=NULL, lease_until=NULL, last_error=NULL
+        WHERE id=ANY(%s)
+          AND target_kind='poll'
+          AND target_ref=%s
+          AND finished_at IS NULL
+          AND lease_id LIKE %s
+          AND lease_until>clock_timestamp()
+    """, (ids, target, prefix))
+    return {"acked": cursor.rowcount}

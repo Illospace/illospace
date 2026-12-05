@@ -24,8 +24,8 @@ async def create(
     if agent_key:
         person = await one(conn, "SELECT key FROM people WHERE id=%s AND active", (person_id,))
         agent = next((a for a in workspace.agents if a.key == agent_key), None) if workspace else None
-        if scopes != ["agent"] or not person or not agent or agent.owner != person["key"]:
-            raise ValueError("The agent must exist, use the agent scope, and belong to the token's person")
+        if not person or not agent or agent.owner != person["key"]:
+            raise ValueError("The agent must exist and belong to the token's person")
     token = secrets.token_urlsafe(32)
     row = await one(
         conn,
