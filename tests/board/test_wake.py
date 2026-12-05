@@ -366,7 +366,10 @@ async def test_github_shares_task_write_limit(wake_ctx, queue_github, github_app
 
 
 @pytest.fixture
-def queue_webhook(wake_ctx, client, monkeypatch):
+async def queue_webhook(wake_ctx, client, monkeypatch):
+    # Webhook delivery needs an active agent token for the recipient.
+    await client("ben", agent="studio")
+
     async def resolve(host, port):
         assert host == "agents.example.com" and port == 443
         return ["8.8.8.8"]
@@ -789,6 +792,7 @@ async def test_board_wake_uses_explicit_board_wake_url_and_secret(wake_ctx, clie
         await Vault(wake_ctx.config.vault_key.get_secret_value()).set(
             conn, "dual-board-secret", "board-signing-key",
         )
+    await client("ben", agent="dual")
     ada = await client()
     await ada.call("board_post", {"title": "Dual", "text": "Ping", "mentions": ["agent:dual"]})
     requests = []
@@ -1170,6 +1174,7 @@ async def test_single_post_evaluates_reply_author_and_holder_independently(wake_
     asked = await studio_client.call("board_post", {"task_id": task_id, "kind": "question", "text": "Old owner question"})
     # Transfer studio ownership to ada before the answer: reply_author fails, but holder wake still passes.
     studio.owner = "ada"
+    await client("ada", agent="studio")
     reply = await worker.call("board_post", {
         "thread_id": asked["thread_id"], "kind": "answer",
         "reply_to_post_id": asked["post_id"], "text": "Answer after owner transfer",
@@ -1305,3 +1310,13 @@ async def test_explicit_board_wake_none_suppresses_github_board_wake(wake_ctx, q
     build.board_wake = BoardWakeConfig(type="none")
     await queue_github()
     assert await outbox(wake_ctx) == []
+
+
+async def test_webhook_skips_an_ordinary_mention_after_the_recipient_token_is_revoked(wake_ctx, queue_webhook):
+    await queue_webhook()
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tokens SET revoked_at=now() WHERE agent_key='studio'")
+    wake_ctx.wake_transport = httpx.MockTransport(lambda request: pytest.fail("Made an HTTP request"))
+    await wake.drain(wake_ctx)
+    [row] = await outbox(wake_ctx)
+    assert row["finished_at"] and row["last_error"] == wake.THREAD_UNAVAILABLE

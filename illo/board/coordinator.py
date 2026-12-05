@@ -519,7 +519,8 @@ async def apply_tool_action(conn, ctx, run_row, action, args):
         target = await acl.target_ok(conn, ctx.workspace, live, target_key, await packet.asker_post(conn, episode))
         cfg = ctx.workspace.config.board.coordinator
         if not target or not (await packet.is_wakeable(conn, ctx.workspace, target_key) or
-                              (target["last_used_at"] and target["last_used_at"] >=
+                              (not packet.is_poll_agent(ctx.workspace, target_key)
+                               and target["last_used_at"] and target["last_used_at"] >=
                                datetime.now(UTC) - timedelta(minutes=cfg.presence_minutes))):
             raise Refusal("Target agent is no longer eligible. Use need_ask_person or need_wait.")
         await _apply_group(conn, live, coord_run, group_key, group_clear)

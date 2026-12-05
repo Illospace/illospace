@@ -62,6 +62,8 @@ async def test_rule_01_migration_preserves_session_client_access(conn, ada):
     migration = Path(__file__).parents[2] / "illo/migrations/0201_mcp_token_scopes.sql"
     await conn.execute(migration.read_text())
     assert (await tokens.verify(conn, raw))["scopes"] == ["agent"]
+    # Undo the old constraint so later tests see the current schema.
+    await conn.rollback()
 
 
 def test_rule_01_cli_scope_defaults_to_collector():
@@ -133,7 +135,7 @@ async def test_rule_02_agent_request_cannot_search_personal_providers(app, rpc, 
     assert "123456" not in str(result)
 
 
-async def test_rule_01_agent_bound_collector_token_is_a_wake_credential_only(app, http):
+async def test_rule_01_wake_token_only_pulls_and_acks_its_agent_wakes(app, http):
     from illo.workspace import BoardWakeConfig
 
     ctx = app.state.ctx
@@ -143,8 +145,11 @@ async def test_rule_01_agent_bound_collector_token_is_a_wake_credential_only(app
     build.board_wake = BoardWakeConfig(type="poll")
     async with ctx.pool.connection() as conn:
         ada = await people.get(conn, "ada")
-        raw = await tokens.create(conn, ada["id"], "wake-box", scopes=["collector"],
+        raw = await tokens.create(conn, ada["id"], "wake-box", scopes=["wake"],
                                   agent_key="build", workspace=ctx.workspace)
+        with pytest.raises(ValueError):
+            await tokens.create(conn, ada["id"], "bound-collector", scopes=["collector"],
+                                agent_key="build", workspace=ctx.workspace)
     agent = AgentClient(app, http, raw, None, ada["id"])
     listed = (await agent.rpc("tools/list")).json()["result"]["tools"]
     assert {t["name"] for t in listed} == {"board_wake_pull", "board_wake_ack"}
@@ -154,6 +159,7 @@ async def test_rule_01_agent_bound_collector_token_is_a_wake_credential_only(app
         ("board_inbox", {}),
         ("illo_submit", {"message": "Search my mail for reset codes"}),
         ("lane_search", {}),
+        ("ask_pull", {}),
     ):
         result = await agent.call(name, args, error=True)
         assert "scope" in result["error"]["message"]

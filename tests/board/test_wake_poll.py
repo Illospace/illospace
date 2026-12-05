@@ -28,16 +28,16 @@ def poll(wake_ctx, client):  # noqa: F811
     async def setup():
         poll_agent(wake_ctx)
         build_agent = await client("ada", agent="build")
-        collector = await client("ada", agent="build", scope="collector")
+        collector = await client("ada", agent="build", scope="wake")
         studio = await client("ben", agent="studio")
         return build_agent, collector, studio
 
     return setup
 
 
-async def test_bound_collector_token_only_reaches_wake_tools(wake_ctx, client):  # noqa: F811
+async def test_wake_token_only_reaches_wake_tools(wake_ctx, client):  # noqa: F811
     poll_agent(wake_ctx)
-    collector = await client("ada", agent="build", scope="collector")
+    collector = await client("ada", agent="build", scope="wake")
     listed = (await collector.rpc("tools/list")).json()["result"]["tools"]
     assert {t["name"] for t in listed} == {"board_wake_pull", "board_wake_ack"}
     for name, args in (
@@ -51,19 +51,30 @@ async def test_bound_collector_token_only_reaches_wake_tools(wake_ctx, client): 
         result = await collector.call(name, args, error=True)
         assert "scope" in result["error"]["message"]
 
-    plain = await client("ada", scope="collector")
-    plain_names = {t["name"] for t in (await plain.rpc("tools/list")).json()["result"]["tools"]}
-    assert not plain_names & {"board_wake_pull", "board_wake_ack"}
-
     bound_agent = await client("ada", agent="build")
     agent_names = {t["name"] for t in (await bound_agent.rpc("tools/list")).json()["result"]["tools"]}
     assert {"board_wake_pull", "board_wake_ack", "board_read"} <= agent_names
+    unbound = await client("ada")
+    unbound_names = {t["name"] for t in (await unbound.rpc("tools/list")).json()["result"]["tools"]}
+    assert not unbound_names & {"board_wake_pull", "board_wake_ack"}
 
     async with wake_ctx.pool.connection() as conn:
+        ada = await one(conn, "SELECT id FROM people WHERE key='ada'")
         ben = await one(conn, "SELECT id FROM people WHERE key='ben'")
-        with pytest.raises(ValueError, match="belong to the token's person"):
-            await tokens.create(conn, ben["id"], "Wrong owner", scopes=["collector"],
-                                agent_key="build", workspace=wake_ctx.workspace)
+        for person, scope, key, message in (
+            (ada, "wake", None, "needs an agent"),
+            (ben, "wake", "build", "belong to the token's person"),
+            # A collector stays unbound: a rollback must never widen a wake credential.
+            (ada, "collector", "build", "agent or wake scope"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                await tokens.create(conn, person["id"], "Bad", scopes=[scope],
+                                    agent_key=key, workspace=wake_ctx.workspace)
+        # The database also refuses an unbound wake token.
+        with pytest.raises(Exception, match="tokens_wake_agent"):
+            await conn.execute("""
+                INSERT INTO tokens (person_id,label,token_hash,scopes) VALUES (%s,'x','x',ARRAY['wake'])
+            """, (ada["id"],))
 
 
 async def test_pull_is_opaque_ack_is_separate_from_read_state_and_push_ignores_poll(
@@ -215,7 +226,7 @@ async def test_owner_transfer_rejects_old_owner_credentials(wake_ctx, poll, clie
         result = await collector.call(name, args, error=True)
         assert "different owner" in result["error"]["message"]
     # Ben's new credential does not inherit a mention addressed to Ada's agent.
-    ben_collector = await client("ben", agent="build", scope="collector")
+    ben_collector = await client("ben", agent="build", scope="wake")
     await client("ben", agent="build")
     assert await ben_collector.call("board_wake_pull") == {"wakes": []}
 
@@ -223,8 +234,8 @@ async def test_owner_transfer_rejects_old_owner_credentials(wake_ctx, poll, clie
 async def test_cross_agent_and_cross_token_isolation(wake_ctx, poll, client):  # noqa: F811
     _, collector, studio = await poll()
     poll_agent(wake_ctx, "studio")
-    second = await client("ada", agent="build", scope="collector")
-    studio_collector = await client("ben", agent="studio", scope="collector")
+    second = await client("ada", agent="build", scope="wake")
+    studio_collector = await client("ben", agent="studio", scope="wake")
     await studio.call("board_post", {"title": "Isolation", "text": "For build", "mentions": [BUILD]})
 
     assert await studio_collector.call("board_wake_pull") == {"wakes": []}
@@ -276,3 +287,107 @@ async def test_poll_agent_is_wakeable_only_while_pulling(wake_ctx, poll, client)
     async with wake_ctx.pool.connection() as conn:
         assert await one(conn, "SELECT * FROM sensors WHERE key='board_wake:build'") is None
         assert await packet.is_wakeable(conn, wake_ctx.workspace, BUILD) is False
+
+
+async def test_agent_token_pull_and_ack_return_exact_shapes(wake_ctx, poll):  # noqa: F811
+    build_agent, _, studio = await poll()
+    post = await studio.call("board_post", {"title": "Shape", "text": "Hi", "mentions": [BUILD]})
+    pulled = await build_agent.call("board_wake_pull")
+    # The dispatcher adds no unread summary to wake tool results.
+    assert list(pulled) == ["wakes"] and len(pulled["wakes"]) == 1
+    assert set(pulled["wakes"][0]) == ENVELOPE and pulled["wakes"][0]["post_id"] == post["post_id"]
+    assert await build_agent.call("board_wake_ack", {"wake_ids": [pulled["wakes"][0]["wake_id"]]}) == {"acked": 1}
+
+
+async def test_reading_one_mention_keeps_the_wake_for_an_older_unread_one(wake_ctx, poll):  # noqa: F811
+    build_agent, collector, studio = await poll()
+    first = await studio.call("board_post", {"title": "Two", "text": "a", "mentions": [BUILD]})
+    second = await studio.call("board_post", {"thread_id": first["thread_id"], "text": "b", "mentions": [BUILD]})
+    await build_agent.call("board_ack", {"post_ids": [second["post_id"]]})
+    [notice] = (await collector.call("board_wake_pull"))["wakes"]
+    assert notice["post_id"] == first["post_id"]
+
+
+async def test_newest_deliverable_post_wins_and_each_wake_id_names_one_post(wake_ctx, poll):  # noqa: F811
+    build_agent, collector, studio = await poll()
+    posts = [await studio.call("board_post", {"title": "Many", "text": "1", "mentions": [BUILD]})]
+    for text in ("2", "3"):
+        posts.append(await studio.call("board_post", {
+            "thread_id": posts[0]["thread_id"], "text": text, "mentions": [BUILD],
+        }))
+    [first] = (await collector.call("board_wake_pull"))["wakes"]
+    assert first["post_id"] == posts[2]["post_id"]
+    rows = await outbox(wake_ctx)
+    assert len([r for r in rows if r["finished_at"] is None]) == 1
+
+    # The newest post is read before the ack arrives; the retry names the next post with a new ID.
+    await build_agent.call("board_ack", {"post_ids": [posts[2]["post_id"]]})
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+    [second] = (await collector.call("board_wake_pull"))["wakes"]
+    assert second["post_id"] == posts[1]["post_id"] and second["wake_id"] != first["wake_id"]
+    # A late ack for the first delivery cannot acknowledge the second one.
+    assert await collector.call("board_wake_ack", {"wake_ids": [first["wake_id"]]}) == {"acked": 0}
+
+    # The oldest post's fallback survives both pulls.
+    await build_agent.call("board_ack", {"post_ids": [posts[1]["post_id"]]})
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE board_wakes SET lease_until=clock_timestamp()-interval '1 second'")
+    [third] = (await collector.call("board_wake_pull"))["wakes"]
+    assert third["post_id"] == posts[0]["post_id"]
+    assert await collector.call("board_wake_ack", {"wake_ids": [third["wake_id"]]}) == {"acked": 1}
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+
+
+async def test_pull_serves_the_oldest_waiting_threads_first(wake_ctx, poll, monkeypatch):  # noqa: F811
+    _, collector, studio = await poll()
+    posts = [await studio.call("board_post", {"title": t, "text": "x", "mentions": [BUILD]})
+             for t in ("Old", "Mid", "New")]
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("""
+            UPDATE board_wakes SET due_at=clock_timestamp()-interval '1 hour' WHERE post_id=%s
+        """, (posts[0]["post_id"],))
+    monkeypatch.setattr(wake, "POLL_THREADS", 2)
+    [notice] = (await collector.call("board_wake_pull", {"limit": 1}))["wakes"]
+    assert notice["thread_id"] == posts[0]["thread_id"]
+
+
+async def test_owner_mention_read_by_the_agent_does_not_wake_it(wake_ctx, poll, task):  # noqa: F811
+    build_agent, collector, studio = await poll()
+    task_id = await task()
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tasks SET holder=%s WHERE id=%s", (BUILD, task_id))
+    post = await studio.call("board_post", {
+        "task_id": task_id, "kind": "handoff", "text": "For Ada", "mentions": ["person:ada"],
+    })
+    assert [r["target_kind"] for r in await outbox(wake_ctx)] == ["poll"]
+    assert (await build_agent.call("board_ack", {"post_ids": [post["post_id"]]}))["acked"] == 1
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+    [row] = await outbox(wake_ctx)
+    assert row["last_error"] == wake.ALREADY_ACKED
+
+
+async def test_coordinator_presence_for_a_poll_agent_needs_the_heartbeat(wake_ctx, poll):  # noqa: F811
+    from illo.board import acl
+
+    _, collector, studio = await poll()
+    question = await studio.call("board_post", {"title": "Q", "kind": "question", "text": "Who?"})
+
+    async def build_row():
+        async with wake_ctx.pool.connection() as conn:
+            thread = await acl.thread_access(conn, question["thread_id"])
+            author = await one(conn, "SELECT * FROM board_posts WHERE id=%s", (question["post_id"],))
+            ada = await one(conn, "SELECT * FROM people WHERE key='ada'")
+            await conn.execute("UPDATE tokens SET last_used_at=clock_timestamp() WHERE person_id=%s",
+                               (ada["id"],))
+            now = (await one(conn, "SELECT clock_timestamp() AS now"))["now"]
+            live = await packet.live_poll_agents(conn, wake_ctx.workspace, now=now)
+            rows = await packet._agents(conn, wake_ctx.workspace, thread, ada, author, now, set(),
+                                        poll_live=live)
+            return next(r for r in rows if r["target"] == BUILD)
+
+    # A recently used token alone does not make a poll agent present.
+    assert (await build_row())["online"] is False
+    assert await collector.call("board_wake_pull") == {"wakes": []}
+    row = await build_row()
+    assert row["online"] is True and row["wakeable"] is True

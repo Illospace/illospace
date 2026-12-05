@@ -104,6 +104,11 @@ def _people_keys(workspace, thread, author, people, *, decision_owner_id=None, r
     ]) if key and key.startswith("person:")]
 
 
+def is_poll_agent(workspace, target):
+    return any(f"agent:{a.key}" == target and a.effective_board_wake().type == "poll"
+               for a in workspace.agents)
+
+
 def wakeable(workspace, target, *, poll_live=None):
     config = workspace.config.board
     for agent in workspace.agents:
@@ -165,11 +170,13 @@ async def _agents(conn, workspace, thread, person, author, now, posted, *, poll_
         row = await acl.target_ok(conn, workspace, thread, target, author)
         if row:
             seen = age_minutes(now, row["last_used_at"])
-            result.append({"target": target, "label": name[:100],
-                           "online": bool(row["last_used_at"] and
-                                          row["last_used_at"] >= now - timedelta(minutes=cfg.presence_minutes)),
+            can_wake = wakeable(workspace, target, poll_live=poll_live)
+            # A poll agent's own pulls touch its token, so only the wake heartbeat proves presence.
+            online = can_wake if is_poll_agent(workspace, target) else bool(
+                row["last_used_at"] and row["last_used_at"] >= now - timedelta(minutes=cfg.presence_minutes))
+            result.append({"target": target, "label": name[:100], "online": online,
                            "last_seen_minutes": seen, "posted_here": target in posted,
-                           "wakeable": wakeable(workspace, target, poll_live=poll_live)})
+                           "wakeable": can_wake})
     result.sort(key=lambda row: (not (row["online"] or row["wakeable"]), row["target"]))
     return result[:5]
 
