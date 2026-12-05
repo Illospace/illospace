@@ -106,7 +106,8 @@ def _people_keys(workspace, thread, author, people, *, decision_owner_id=None, r
 
 def wakeable(workspace, target):
     return workspace.config.board.wake_webhooks and any(
-        f"agent:{a.key}" == target and a.wake.type == "webhook" for a in workspace.agents)
+        f"agent:{a.key}" == target and a.effective_board_wake().type == "webhook"
+        for a in workspace.agents)
 
 
 async def _agents(conn, workspace, thread, person, author, now, posted):
