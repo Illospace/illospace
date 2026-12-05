@@ -104,13 +104,64 @@ def _people_keys(workspace, thread, author, people, *, decision_owner_id=None, r
     ]) if key and key.startswith("person:")]
 
 
-def wakeable(workspace, target):
-    return workspace.config.board.wake_webhooks and any(
-        f"agent:{a.key}" == target and a.effective_board_wake().type == "webhook"
-        for a in workspace.agents)
+def is_poll_agent(workspace, target):
+    return any(f"agent:{a.key}" == target and a.effective_board_wake().type == "poll"
+               for a in workspace.agents)
 
 
-async def _agents(conn, workspace, thread, person, author, now, posted):
+def wakeable(workspace, target, *, poll_live=None):
+    config = workspace.config.board
+    for agent in workspace.agents:
+        if f"agent:{agent.key}" != target:
+            continue
+        board_wake = agent.effective_board_wake()
+        if board_wake.type == "webhook":
+            return config.wake_webhooks
+        if board_wake.type == "poll":
+            return bool(config.wake_poll and poll_live and agent.key in poll_live)
+        return False
+    return False
+
+
+async def live_poll_agents(conn, workspace, now=None):
+    config = workspace.config.board
+    if not config.enabled or not config.wake_poll:
+        return frozenset()
+    poll_agents = {a.key: a for a in workspace.agents if a.effective_board_wake().type == "poll"}
+    if not poll_agents:
+        return frozenset()
+    sensor_keys = [f"board_wake:{key}" for key in poll_agents]
+    if now is None:
+        now = (await one(conn, "SELECT clock_timestamp() AS now"))["now"]
+    cutoff = now - timedelta(seconds=config.poll_heartbeat_seconds)
+    rows = await all_rows(conn, """
+        SELECT key, detail FROM sensors
+        WHERE key=ANY(%s) AND last_ok_at IS NOT NULL AND last_ok_at>=%s
+    """, (sensor_keys, cutoff))
+    live = set()
+    for row in rows:
+        agent_key = row["key"].removeprefix("board_wake:")
+        agent = poll_agents.get(agent_key)
+        if not agent:
+            continue
+        try:
+            meta = json.loads(row["detail"]) if row.get("detail") else {}
+        except (TypeError, ValueError):
+            meta = {}
+        if isinstance(meta, dict) and meta.get("owner") == agent.owner:
+            live.add(agent_key)
+    return frozenset(live)
+
+
+async def is_wakeable(conn, workspace, target, now=None):
+    if wakeable(workspace, target):
+        return True
+    if not target.startswith("agent:"):
+        return False
+    return wakeable(workspace, target, poll_live=await live_poll_agents(conn, workspace, now=now))
+
+
+async def _agents(conn, workspace, thread, person, author, now, posted, *, poll_live=None):
     cfg = workspace.config.board.coordinator
     targets = [(f"agent:{a.key}", a.name) for a in workspace.agents if a.owner == person["key"]]
     targets.append((f"person:{person['key']}", f"{person['name'][:80]}'s agents"))
@@ -119,11 +170,13 @@ async def _agents(conn, workspace, thread, person, author, now, posted):
         row = await acl.target_ok(conn, workspace, thread, target, author)
         if row:
             seen = age_minutes(now, row["last_used_at"])
-            result.append({"target": target, "label": name[:100],
-                           "online": bool(row["last_used_at"] and
-                                          row["last_used_at"] >= now - timedelta(minutes=cfg.presence_minutes)),
+            can_wake = wakeable(workspace, target, poll_live=poll_live)
+            # A poll agent's own pulls touch its token, so only the wake heartbeat proves presence.
+            online = can_wake if is_poll_agent(workspace, target) else bool(
+                row["last_used_at"] and row["last_used_at"] >= now - timedelta(minutes=cfg.presence_minutes))
+            result.append({"target": target, "label": name[:100], "online": online,
                            "last_seen_minutes": seen, "posted_here": target in posted,
-                           "wakeable": wakeable(workspace, target)})
+                           "wakeable": can_wake})
     result.sort(key=lambda row: (not (row["online"] or row["wakeable"]), row["target"]))
     return result[:5]
 
@@ -131,6 +184,7 @@ async def _agents(conn, workspace, thread, person, author, now, posted):
 async def _candidates(conn, workspace, thread, author, people, posts, now, *, decision_owner_id=None, requester=None):
     posted = {p["actor"] if p["provenance"].get("agent_key")
               else "person:" + p["provenance"].get("person_key", "") for p in posts if not p["is_human"]}
+    poll_live = await live_poll_agents(conn, workspace, now=now)
     result = []
     for key in _people_keys(
         workspace, thread, author, people, decision_owner_id=decision_owner_id, requester=requester
@@ -144,7 +198,8 @@ async def _candidates(conn, workspace, thread, author, people, posts, now, *, de
                        "areas": [area[:40] for area in person["areas"][:6]],
                        "local_time": now.astimezone(ZoneInfo(person["timezone"])).strftime("%H:%M"),
                        "in_hours": in_window(workspace, person, now), "escalations_today": n["n"],
-                       "agents": await _agents(conn, workspace, thread, person, author, now, posted)})
+                       "agents": await _agents(conn, workspace, thread, person, author, now, posted,
+                                               poll_live=poll_live)})
         if len(result) == 5:
             break
     return result

@@ -109,8 +109,17 @@ async def test_token_cli_checks_owner_and_lists_agent(pool, root, capsys):
         with pytest.raises(ValueError, match="agent must exist"):
             await execute(parser().parse_args([*base, key]), config)
     collector = ["token", "create", "--person", "ada", "--label", "example", "--agent", "build"]
-    with pytest.raises(ValueError, match="agent scope"):
+    with pytest.raises(ValueError, match="agent or wake scope"):
         await execute(parser().parse_args(collector), config)
+    # A wake token binds one agent and pulls only its board wakes.
+    wake = [*collector, "--scope", "wake"]
+    assert await execute(parser().parse_args(wake), config) == 0
+    capsys.readouterr()
+    await execute(parser().parse_args(["token", "list"]), config)
+    assert "wake  build" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="needs an agent"):
+        await execute(parser().parse_args(["token", "create", "--person", "ada", "--label", "x",
+                                           "--scope", "wake"]), config)
 
 
 async def test_doctor_prints_task_reference_warnings(pool, root, capsys, monkeypatch):

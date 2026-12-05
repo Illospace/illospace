@@ -54,13 +54,18 @@ def allowed_tools(
     board_enabled=True,
     acts_for_owner: bool = True,
 ) -> frozenset[str]:
+    wake_tools = board.WAKE_NAMES if board_enabled and token.get("agent_key") else frozenset()
     if token["scopes"] == ["agent"]:
         names = AGENT_TOOLS if pages_enabled else AGENT_TOOLS - PAGE_TOOLS
         if not acts_for_owner:
             names = names - OWNER_AGENT_TOOLS
-        return names | board.NAMES if board_enabled else names
+        return (names | board.NAMES | wake_tools) if board_enabled else names
     if token["scopes"] == ["collector"]:
-        return COLLECTOR_TOOLS
+        # Collector tokens never carry an agent; refuse one that does instead of guessing.
+        return frozenset() if token.get("agent_key") else COLLECTOR_TOOLS
+    if token["scopes"] == ["wake"]:
+        # A wake token delivers one agent's board wakes and can do nothing else.
+        return wake_tools
     return frozenset()
 
 
@@ -290,7 +295,7 @@ async def dispatch(ctx: ClientContext, body) -> tuple[Response, str, dict, str, 
                     "stalled_reason": "turn_cap",
                 }, is_error=True)
             else:
-                if has_board and name != "board_inbox" and isinstance(value, dict):
+                if has_board and name not in {"board_inbox", *board.WAKE_NAMES} and isinstance(value, dict):
                     await add_board_unread(ctx, value)
                 result = tool_result(value)
         except ValidationError as exc:

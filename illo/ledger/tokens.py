@@ -19,13 +19,15 @@ async def create(
 ) -> str:
     """Create a client token for an active person."""
     scopes = ["collector"] if scopes is None else scopes
-    if scopes not in (["collector"], ["agent"]):
-        raise ValueError("Choose one token scope: collector or agent")
+    if scopes not in (["collector"], ["agent"], ["wake"]):
+        raise ValueError("Choose one token scope: collector, agent, or wake")
+    if scopes == ["wake"] and not agent_key:
+        raise ValueError("A wake token needs an agent")
     if agent_key:
         person = await one(conn, "SELECT key FROM people WHERE id=%s AND active", (person_id,))
         agent = next((a for a in workspace.agents if a.key == agent_key), None) if workspace else None
-        if scopes != ["agent"] or not person or not agent or agent.owner != person["key"]:
-            raise ValueError("The agent must exist, use the agent scope, and belong to the token's person")
+        if scopes == ["collector"] or not person or not agent or agent.owner != person["key"]:
+            raise ValueError("The agent must exist, use the agent or wake scope, and belong to the token's person")
     token = secrets.token_urlsafe(32)
     row = await one(
         conn,

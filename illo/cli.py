@@ -52,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
     create = token.add_parser("create")
     create.add_argument("--person", required=True)
     create.add_argument("--label", required=True)
-    create.add_argument("--scope", choices=("collector", "agent"), default="collector")
+    create.add_argument("--scope", choices=("collector", "agent", "wake"), default="collector")
     create.add_argument("--agent")
     listing = token.add_parser("list")
     listing.add_argument("--person")
