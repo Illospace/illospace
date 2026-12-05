@@ -880,7 +880,7 @@ async def test_unmentioned_reply_wakes_asking_agent_without_task_holder(wake_ctx
     assert row["target_kind"] == "webhook"
     assert row["target_ref"] == STUDIO
     assert row["post_id"] == reply_post_id
-    assert row["payload"] == {"reply_owner_id": studio_client.person_id}
+    assert row["payload"] == {"reply_owner_id": studio_client.person_id, "reply_token_id": studio_client.token_id}
 
     requests = []
 
@@ -1047,12 +1047,14 @@ async def test_task_lists_redacts_agent_wake_urls_and_secrets(wake_ctx, client):
             "url": "https://agents.example.com/board?token=board-secret",
             "secret": "board-vault-key",
         },
+        "acts_for_owner": False,
     }))
     ada = await client("ada")
     mcp_result = await ada.call("task_lists")
     entry = next(a for a in mcp_result["agents"] if a["key"] == "secret-agent")
     assert entry["wake"] == {"type": "webhook"}
     assert entry["board_wake"] == {"type": "webhook"}
+    assert entry["acts_for_owner"] is False
     dumped = json.dumps(mcp_result["agents"])
     assert "task-secret" not in dumped and "board-secret" not in dumped
     assert "task-vault-key" not in dumped and "board-vault-key" not in dumped
@@ -1207,3 +1209,98 @@ async def test_ordinary_mention_does_not_overwrite_pending_headstart(wake_ctx, c
         (headstart["id"], {"headstart": True}),
         (ordinary["post_id"], {}),
     ]
+
+
+async def test_coalesced_replies_across_two_tokens_survive_second_token_revocation(wake_ctx, client, queue_webhook):
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    tok1 = await client("ben", agent="studio")
+    tok2 = await client("ben", agent="studio")
+    other = await client("ada", agent="build")
+
+    q1 = await tok1.call("board_post", {"title": "TwoTokens", "kind": "question", "text": "Q1"})
+    q2 = await tok2.call("board_post", {"thread_id": q1["thread_id"], "kind": "question", "text": "Q2"})
+    a1 = await other.call("board_post", {
+        "thread_id": q1["thread_id"], "kind": "answer", "reply_to_post_id": q1["post_id"], "text": "A1",
+    })
+    await other.call("board_post", {
+        "thread_id": q1["thread_id"], "kind": "answer", "reply_to_post_id": q2["post_id"], "text": "A2",
+    })
+    assert len(await outbox(wake_ctx)) == 1
+
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tokens SET revoked_at=now() WHERE id=%s", (tok2.token_id,))
+    requests = []
+    wake_ctx.wake_transport = httpx.MockTransport(lambda req: (requests.append(req), httpx.Response(204))[1])
+    await wake.drain(wake_ctx)
+    [req] = requests
+    assert json.loads(req.content)["post_id"] == a1["post_id"]
+
+
+async def test_fallback_retry_uses_distinct_event_id(wake_ctx, client, task, queue_webhook):
+    task_id = await task()
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tasks SET holder=%s WHERE id=%s", (STUDIO, task_id))
+    worker = await client("ada", agent="build")
+
+    p1 = await worker.call("board_post", {"task_id": task_id, "text": "Explicit mention", "mentions": [STUDIO]})
+    p2 = await worker.call("board_post", {"thread_id": p1["thread_id"], "kind": "handoff", "text": "Handoff"})
+    [row] = await outbox(wake_ctx)
+    seen = []
+
+    def respond(req):
+        seen.append((req.headers["X-Illo-Event-Id"], json.loads(req.content)["post_id"]))
+        return httpx.Response(503 if len(seen) == 1 else 204)
+
+    wake_ctx.wake_transport = httpx.MockTransport(respond)
+    assert await wake.run_once(wake_ctx)
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tasks SET holder='person:ada' WHERE id=%s", (task_id,))
+    await make_due(wake_ctx)
+    assert await wake.run_once(wake_ctx)
+    assert seen == [
+        (f"board_wake:{row['id']}", p2["post_id"]),
+        (f"board_wake:{row['id']}:{p1['post_id']}", p1["post_id"]),
+    ]
+
+
+async def test_ordinary_mention_does_not_overwrite_pre_upgrade_headstart(wake_ctx, client, task, queue_webhook):
+    worker = await client(agent="build")
+    studio = await client("ben", agent="studio")
+    task_id = await task(ticket=TICKET)
+    question = await worker.call("board_post", {
+        "task_id": task_id, "ticket_url": TICKET, "kind": "question", "text": "Help",
+    })
+    async with wake_ctx.pool.connection() as conn:
+        headstart = await one(conn, """
+            INSERT INTO board_posts (thread_id,actor,kind,text,mentions,reply_to_post_id,provenance)
+            VALUES (%s,'illo','message','Headstart',%s,%s,%s) RETURNING *
+        """, (question["thread_id"], [STUDIO], question["post_id"],
+              Jsonb({"via": "coordinator", "purpose": "headstart"})))
+        await conn.execute("""
+            INSERT INTO board_mentions (thread_id,post_id,target,recipient_person_id)
+            VALUES (%s,%s,%s,%s)
+        """, (question["thread_id"], headstart["id"], STUDIO, studio.person_id))
+        # Pre-upgrade headstart wake row has empty payload {}.
+        await conn.execute("""
+            INSERT INTO board_wakes (thread_id,post_id,target_kind,target_ref,payload)
+            VALUES (%s,%s,'webhook',%s,'{}')
+        """, (question["thread_id"], headstart["id"], STUDIO))
+
+    ordinary = await worker.call("board_post", {
+        "thread_id": question["thread_id"], "text": "Ordinary follow-up", "mentions": [STUDIO],
+    })
+    rows = await outbox(wake_ctx)
+    assert [r["post_id"] for r in rows] == [headstart["id"], ordinary["post_id"]]
+
+
+async def test_explicit_board_wake_none_suppresses_github_board_wake(wake_ctx, queue_github):
+    from illo.workspace import BoardWakeConfig
+
+    build = next(a for a in wake_ctx.workspace.agents if a.key == "build")
+    assert build.wake.type == "github_issue"
+    build.board_wake = BoardWakeConfig(type="none")
+    await queue_github()
+    assert await outbox(wake_ctx) == []

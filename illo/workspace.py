@@ -619,6 +619,7 @@ class Agent(Model):
             "good_at": self.good_at,
             "wake": {"type": self.wake.type},
             "board_wake": {"type": self.effective_board_wake().type},
+            "acts_for_owner": self.acts_for_owner,
         }
 
     def can_act_for_owner(self) -> bool:

@@ -91,7 +91,8 @@ async def _episode(conn, thread_id, post, prior_pending_post_id, prior_turn_cap_
 def _github_assignees(workspace, repo):
     return {
         agent.wake.assignee.lower() for agent in workspace.agents
-        if agent.wake.type == "github_issue" and repo in {r.lower() for r in agent.wake.repos}
+        if agent.effective_board_wake().type == "github_issue"
+        and repo in {r.lower() for r in agent.wake.repos}
     }
 
 
@@ -209,6 +210,7 @@ async def _webhook_post(conn, workspace, thread_id, post_id, target, agent, *, m
         SELECT p.id,p.kind,p.at,p.actor,p.is_human,p.person_id,p.token_id,p.provenance,p.mentions,
             owner.id AS owner_id,
             r.actor AS reply_actor,
+            r.token_id AS reply_token_id,
             {mention_sql} AS mention_ok,
             {holder_sql} AS holder_ok,
             {reply_sql} AS reply_ok,
@@ -258,9 +260,13 @@ def _entry_payload(visible, *, target, headstart=False):
         payload["holder_owner_id"] = visible["owner_id"]
     if visible["reply_ok"]:
         payload["reply_owner_id"] = visible["owner_id"]
+        if visible.get("reply_token_id") is not None:
+            payload["reply_token_id"] = visible["reply_token_id"]
     if visible["mention_ok"]:
         if visible["is_human"] and visible.get("reply_actor") == target:
             payload["reply_mention"] = True
+            if visible.get("reply_token_id") is not None:
+                payload["reply_token_id"] = visible["reply_token_id"]
         elif payload:
             payload["mention"] = True
     return payload
@@ -283,22 +289,26 @@ def _decode_candidate(meta):
 
 def _candidate_buckets(meta):
     buckets = set()
+    tok = meta.get("reply_token_id")
     if meta.get("holder_owner_id") is not None:
         buckets.add("holder")
     if meta.get("reply_owner_id") is not None:
-        buckets.add("reply_author")
+        buckets.add(f"reply_author:{tok}")
     if meta.get("reply_mention"):
-        buckets.add("reply_mention")
+        buckets.add(f"reply_mention:{tok}")
     elif meta.get("mention") or not buckets:
         buckets.add("mention")
     return buckets
 
 
-def _covered_by(buckets):
-    covered = set(buckets)
-    if "mention" in covered:
-        covered.add("reply_mention")
-    return covered
+def _is_covered(buckets, covered):
+    for bucket in buckets:
+        if bucket in covered:
+            continue
+        if bucket.startswith("reply_mention:") and "mention" in covered:
+            continue
+        return False
+    return True
 
 
 def _merge_coalesced_payload(old_post_id, old_payload, new_payload):
@@ -309,7 +319,7 @@ def _merge_coalesced_payload(old_post_id, old_payload, new_payload):
             candidates.append((item["post_id"], {k: v for k, v in item.items() if k != "post_id"}))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
 
-    covered = _covered_by(_candidate_buckets(new_payload))
+    covered = _candidate_buckets(new_payload)
     retained = []
     seen_posts = set()
     for pid, meta in candidates:
@@ -317,13 +327,13 @@ def _merge_coalesced_payload(old_post_id, old_payload, new_payload):
             continue
         seen_posts.add(pid)
         buckets = _candidate_buckets(meta)
-        if buckets - covered:
+        if not _is_covered(buckets, covered):
             entry = {"post_id": pid, **meta}
             if not meta:
                 entry["mention"] = True
             retained.append(entry)
-            covered |= _covered_by(buckets)
-            if len(retained) >= 4:
+            covered |= buckets
+            if len(retained) >= 8:
                 break
     merged = dict(new_payload)
     if retained:
@@ -334,14 +344,21 @@ def _merge_coalesced_payload(old_post_id, old_payload, new_payload):
 async def _enqueue_agent_wake(conn, *, thread_id, post_id, target_kind, target_ref, payload, coalesce=True):
     if coalesce:
         pending = await one(conn, """
-            SELECT id,post_id,payload,attempts,lease_until FROM board_wakes
-            WHERE thread_id=%s AND target_kind=%s AND target_ref=%s
-              AND finished_at IS NULL
-              AND (lease_until IS NULL OR lease_until<now())
-              AND NOT COALESCE((payload->>'headstart')::boolean, false)
-              AND post_id<%s
-            ORDER BY post_id DESC, id DESC
-            FOR UPDATE SKIP LOCKED
+            SELECT w.id,w.post_id,w.payload,w.attempts,w.lease_until FROM board_wakes w
+            WHERE w.thread_id=%s AND w.target_kind=%s AND w.target_ref=%s
+              AND w.finished_at IS NULL
+              AND (w.lease_until IS NULL OR w.lease_until<now())
+              AND NOT COALESCE((w.payload->>'headstart')::boolean, false)
+              AND NOT EXISTS (
+                  SELECT 1 FROM board_posts hp
+                  WHERE hp.thread_id=w.thread_id AND hp.id=w.post_id
+                    AND hp.actor='illo'
+                    AND hp.provenance->>'via'='coordinator'
+                    AND hp.provenance->>'purpose'='headstart'
+              )
+              AND w.post_id<%s
+            ORDER BY w.post_id DESC, w.id DESC
+            FOR UPDATE OF w SKIP LOCKED
             LIMIT 1
         """, (thread_id, target_kind, target_ref, post_id))
         if pending:
@@ -596,7 +613,9 @@ async def _deliver_webhook(ctx, wake):
     body = json.dumps({"event": "board.mention", "thread_id": wake["thread_id"],
                        "post_id": post["id"], "kind": post["kind"], "at": at}).encode()
     timestamp = str(int(time.time()))
-    headers = {"Content-Type": "application/json", "X-Illo-Event-Id": f"board_wake:{wake['id']}",
+    event_id = (f"board_wake:{wake['id']}" if post["id"] == wake["post_id"]
+                else f"board_wake:{wake['id']}:{post['id']}")
+    headers = {"Content-Type": "application/json", "X-Illo-Event-Id": event_id,
                "X-Illo-Timestamp": timestamp}
     if secret:
         headers["X-Illo-Signature"] = "sha256=" + hmac.digest(secret.encode(), body, "sha256").hex()
