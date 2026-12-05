@@ -2,23 +2,26 @@
 
 import json
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 
 from collectors.common import CollectorError
+from collectors.t3 import board_wakes as wakes_module
 from collectors.t3 import collector as module
 from collectors.t3.board_wakes import (
+    BACKOFF_MAX_S,
     BoardWakes,
     WakeAgent,
+    backoff,
     board_post_receipt,
     board_thread_id,
 )
-from collectors.t3.collector import Config, Thread, run, wake_delay
+from collectors.t3.collector import Config, run
 
 
 class FakeIllo:
-    def __init__(self):
+    def __init__(self, agent="desk"):
+        self.agent = agent
         self.wakes = []
         self.acked = []
         self.fail_pull = False
@@ -38,31 +41,44 @@ class FakeIllo:
 
 
 class FakeT3:
+    """Counts accepted turns the way T3 does: a repeated clientRequestId adds nothing."""
+
     def __init__(self):
         self.open = {"local-a", "local-b", "inbox"}
-        self.sent = []
-        self.launched = []
+        self.requests = {}
+        self.launches = {}
         self.fail_send = False
+        self.lose_launch_reply = False
 
     def thread_open(self, thread_id):
         return thread_id in self.open
 
+    def thread_exists(self, thread_id):
+        return thread_id in self.open or thread_id.startswith("archived")
+
     def send(self, thread_id, message, request_id):
         if self.fail_send:
             raise CollectorError("T3 refused the turn.")
-        self.sent.append((thread_id, message, request_id))
+        self.requests.setdefault(request_id, (thread_id, message))
 
     def launch(self, project_id, title, message, request_id):
-        self.launched.append((project_id, title, message, request_id))
-        return f"spawned-{len(self.launched)}"
+        thread = self.launches.setdefault(request_id, (f"spawned-{len(self.launches) + 1}", project_id, message))[0]
+        self.open.add(thread)
+        if self.lose_launch_reply:
+            raise CollectorError("The launch reply timed out.")
+        return thread
+
+    @property
+    def turns(self):
+        return list(self.requests.values())
 
 
-def wake(wake_id, thread_id, post_id=None):
-    return {"wake_id": wake_id, "event": "board.wake", "target": "agent:desk", "thread_id": thread_id,
-            "post_id": post_id or wake_id * 10, "kind": "message", "at": "2026-01-01T00:00:00+00:00"}
+def wake(wake_id, thread_id, target="agent:desk"):
+    return {"wake_id": wake_id, "event": "board.wake", "target": target, "thread_id": thread_id,
+            "post_id": wake_id * 10, "kind": "message", "at": "2026-01-01T00:00:00+00:00"}
 
 
-def receipt(thread, board_thread, finished="2026-01-01T00:00:00Z", server="illo", status="completed"):
+def receipt(board_thread, finished="2026-01-01T00:00:00Z", server="illo", status="completed"):
     return {
         "type": "dynamic_tool", "status": status, "toolName": f"mcp__{server}__board_post",
         "toolSource": {"key": f"mcp:{server}", "name": server, "kind": "integration"},
@@ -71,184 +87,314 @@ def receipt(thread, board_thread, finished="2026-01-01T00:00:00Z", server="illo"
     }
 
 
+class Database:
+    def __init__(self, path):
+        self.path = path
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, "
+                       "project_id TEXT NOT NULL, archived_at TEXT, deleted_at TEXT)")
+            db.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, "
+                       "thread_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, "
+                       "payload_json TEXT NOT NULL)")
+            for thread, project in (("local-a", "p"), ("local-b", "p"), ("local-c", "other"), ("inbox", "p")):
+                db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL)",
+                           (thread, project))
+        self.count = 0
+
+    def post(self, thread, board_thread, finished="2026-01-01T00:00:00Z", status="completed", item_id=None):
+        self.count += 1
+        item = receipt(board_thread, finished, status=status)
+        with sqlite3.connect(self.path) as db:
+            # T3 upserts by turn_item_id, so a completion keeps the first rowid.
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?) "
+                "ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json",
+                (item_id or f"item-{self.count}", thread, "dynamic_tool", status, json.dumps(item)))
+
+    def filler(self, count):
+        with sqlite3.connect(self.path) as db:
+            db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?)",
+                           [(f"fill-{self.count}-{n}", "local-a", "reasoning", "completed", "{}")
+                            for n in range(count)])
+        self.count += 1
+
+
 @pytest.fixture
-def make(tmp_path):
+def env(tmp_path):
     def build(**overrides):
         token = tmp_path / "wake-token"
         token.write_text("example-wake-token\n")
+        token.chmod(0o600)
         t3_token = tmp_path / "t3-token"
         t3_token.write_text("example-t3-token\n")
+        t3_token.chmod(0o600)
+        database = Database(tmp_path / "statev2.sqlite") if not (tmp_path / "statev2.sqlite").exists() else None
         values = {
             "mcp_url": "https://illo.example/mcp", "token_file": token, "t3_token_file": t3_token,
-            "state_file": tmp_path / "state.json", "board_wakes": True,
+            "state_file": tmp_path / "state.json", "board_wakes": True, "data_path": tmp_path / "statev2.sqlite",
             "wake_agents": {"desk": {"token_file": str(token)}}, **overrides,
         }
         config = Config(**values)
-        saves = []
-        collector = SimpleNamespace(config=config, source=FakeT3(), state={}, clock=lambda: 1_000_000.0)
-        collector.save = lambda: saves.append(json.loads(json.dumps(collector.state)))
+        t3 = FakeT3()
         illo = FakeIllo()
-        wakes = BoardWakes(collector, list(config.wake_agents.values()), {"desk": illo})
-        return wakes, collector.source, illo, saves
+        wakes = BoardWakes(config, t3, {"desk": illo}, clock=lambda: 1_000_000.0)
+        return wakes, t3, illo, database
 
     return build
 
 
-def bind(wakes, board_thread, local, finished="2026-01-01T00:00:00Z"):
-    thread = Thread(local, "t", "working", "", "", "p")
-    thread.board_posts = [board_post_receipt(receipt(local, board_thread, finished), {"illo"})]
-    wakes.scan_threads([thread])
-
-
-def test_warm_wake_sends_one_opaque_queued_turn_then_acks(make):
-    wakes, t3, illo, saves = make()
-    bind(wakes, 41, "local-a")
+def test_warm_wake_sends_one_opaque_queued_turn_then_acks(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
     illo.wakes = [wake(5, 41)]
-    wakes.tick()
-    [(thread, message, request_id)] = t3.sent
-    assert thread == "local-a" and request_id == "illo-board-wake-5"
-    assert "board thread 41" in message and "board_read" in message
+    assert wakes.run_once()
+    [(request, (thread, message))] = t3.requests.items()
+    assert thread == "local-a" and request.startswith("illo-board-wake-") and request.endswith("-5")
+    assert "board thread 41" in message and 'named "illo"' in message and "agent desk" in message
     assert illo.acked == [[5]]
-    # The state file recorded the delivery before the ack went out.
-    assert "5" in saves[-1]["board"]["sent"]
+    saved = json.loads(wakes.path.read_text())
+    assert saved["outbox"] == {} and "5" in saved["done"]["desk"]
 
 
-def test_a_crash_before_the_ack_redelivers_without_a_second_turn(make):
-    wakes, t3, illo, _ = make()
-    bind(wakes, 41, "local-a")
-    illo.wakes = [wake(5, 41)]
+def test_a_crash_after_the_send_replays_the_same_group(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    db.post("local-a", 42)
+    illo.wakes = [wake(5, 41), wake(6, 42)]
     illo.fail_ack = True
-    with pytest.raises(CollectorError):
-        wakes.tick()
+    assert not wakes.run_once()
+    # A new process reads the state file. A third wake joins the retry.
     illo.fail_ack = False
-    wakes.tick()
-    assert len(t3.sent) == 1 and illo.acked == [[5]]
+    db.post("local-a", 43)
+    illo.wakes.append(wake(7, 43))
+    again = BoardWakes(wakes.config, t3, {"desk": illo}, clock=lambda: 1_000_100.0)
+    assert again.run_once()
+    groups = sorted(sorted(int(x) for x in r.split("-")[4:]) for r in t3.requests)
+    assert groups == [[5, 6], [7]]
+    assert sorted(sum(illo.acked, [])) == [5, 6, 7]
 
 
-def test_a_lost_state_file_resends_with_the_same_request_id(make):
-    wakes, t3, illo, _ = make()
-    bind(wakes, 41, "local-a")
-    illo.wakes = [wake(5, 41)]
-    illo.fail_ack = True
-    with pytest.raises(CollectorError):
-        wakes.tick()
-    wakes.state["sent"].clear()  # The process stopped before it saved.
-    illo.fail_ack = False
-    wakes.tick()
-    # T3 drops the repeated clientRequestId, so the agent still gets one turn.
-    assert [s[2] for s in t3.sent] == ["illo-board-wake-5", "illo-board-wake-5"]
-
-
-def test_a_failed_send_is_not_acknowledged(make):
-    wakes, t3, illo, _ = make()
-    bind(wakes, 41, "local-a")
+def test_a_failed_send_is_not_acknowledged_and_is_replayed(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
     illo.wakes = [wake(5, 41)]
     t3.fail_send = True
-    with pytest.raises(CollectorError):
-        wakes.tick()
-    assert illo.acked == [] and "5" not in wakes.state["sent"]
+    assert not wakes.run_once()
+    assert illo.acked == [] and t3.turns == []
+    t3.fail_send = False
+    assert wakes.run_once()
+    assert len(t3.turns) == 1 and illo.acked == [[5]]
 
 
-def test_wakes_for_one_local_thread_share_one_turn(make):
-    wakes, t3, illo, _ = make()
-    bind(wakes, 41, "local-a")
-    bind(wakes, 42, "local-a")
+def test_wakes_for_one_local_thread_share_one_turn(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    db.post("local-a", 42)
     illo.wakes = [wake(6, 42), wake(5, 41)]
-    wakes.tick()
-    [(thread, message, request_id)] = t3.sent
-    assert request_id == "illo-board-wake-5-6" and "41, 42" in message
-    assert illo.acked == [[5, 6]]
+    assert wakes.run_once()
+    [(request, (_, message))] = t3.requests.items()
+    assert request.endswith("-5-6") and "41, 42" in message
 
 
-def test_the_latest_local_poster_owns_the_board_thread(make):
-    wakes, t3, illo, _ = make()
-    bind(wakes, 41, "local-a", "2026-01-01T00:00:00Z")
-    bind(wakes, 41, "local-b", "2026-01-02T00:00:00Z")
-    bind(wakes, 41, "local-a", "2025-12-31T00:00:00Z")  # An older receipt read later.
+def test_the_latest_local_poster_owns_the_board_thread(env):
+    wakes, t3, illo, db = env()
+    db.post("local-b", 41, "2026-01-02T00:00:00Z")
+    db.post("local-a", 41, "2026-01-01T00:00:00Z")  # Older, but read later.
     illo.wakes = [wake(5, 41)]
-    wakes.tick()
-    assert t3.sent[0][0] == "local-b"
+    assert wakes.run_once()
+    assert t3.turns[0][0] == "local-b"
+
+
+def test_a_late_completion_far_behind_the_head_still_binds(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41, status="running", item_id="slow")
+    wakes.run_once()
+    db.filler(10_000)
+    db.post("local-a", 41, "2026-01-01T00:00:05Z", status="completed", item_id="slow")
+    illo.wakes = [wake(5, 41)]
+    assert wakes.run_once()
+    assert t3.turns[0][0] == "local-a"
+
+
+def test_history_binds_old_posts_and_holds_unknown_wakes_until_it_ends(env, monkeypatch):
+    monkeypatch.setattr(wakes_module, "HISTORY_BATCH", 5_000)
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    db.filler(12_000)
+    illo.wakes = [wake(5, 41), wake(6, 99)]
+    wakes.run_once()
+    # The old post is beyond the first history batch. Neither wake is dropped yet.
+    assert illo.acked == [] and t3.turns == []
+    wakes.run_once()
+    wakes.run_once()
+    assert t3.turns[0][0] == "local-a"
+    assert sorted(sum(illo.acked, [])) == [5, 6]  # 99 has no thread: skip drops it after history.
+
+
+def test_the_project_map_limits_bindings(env):
+    wakes, t3, illo, db = env(projects={"p": "acme/app"})
+    db.post("local-c", 41)
+    illo.wakes = [wake(5, 41)]
+    assert wakes.run_once()
+    assert t3.turns == [] and illo.acked == [[5]]
 
 
 @pytest.mark.parametrize("gone", ["archived", "unbound"])
-def test_cold_wake_is_skipped_and_acknowledged_by_default(make, gone):
-    wakes, t3, illo, _ = make()
+def test_cold_wake_is_skipped_and_acknowledged_by_default(env, gone):
+    wakes, t3, illo, db = env()
     if gone == "archived":
-        bind(wakes, 41, "local-a")
+        db.post("local-a", 41)
         t3.open.discard("local-a")
     illo.wakes = [wake(5, 41)]
-    wakes.tick()
-    assert t3.sent == [] and t3.launched == [] and illo.acked == [[5]]
+    assert wakes.run_once()
+    assert t3.turns == [] and t3.launches == {} and illo.acked == [[5]]
 
 
-def test_cold_wake_goes_to_the_inbox_thread_or_waits(make):
-    wakes, t3, illo, _ = make(cold_policy="inbox_thread", cold_inbox_thread_id="inbox")
+def test_cold_wake_goes_to_the_inbox_thread_or_waits(env):
+    wakes, t3, illo, _ = env(cold_policy="inbox_thread", cold_inbox_thread_id="inbox")
     illo.wakes = [wake(5, 41)]
-    wakes.tick()
-    assert t3.sent[0][0] == "inbox" and illo.acked == [[5]]
+    assert wakes.run_once()
+    assert t3.turns[0][0] == "inbox" and illo.acked == [[5]]
     t3.open.discard("inbox")
     illo.wakes = [wake(6, 43)]
-    wakes.tick()
-    assert len(t3.sent) == 1 and illo.acked == [[5]]
+    assert wakes.run_once()
+    assert len(t3.turns) == 1 and illo.acked == [[5]]
 
 
-def test_cold_spawn_launches_binds_and_respects_its_cap(make):
-    wakes, t3, illo, _ = make(cold_policy="spawn", cold_spawn_project_id="project-a", cold_spawn_max=1)
+def test_cold_spawn_launches_once_binds_as_fallback_and_respects_the_cap(env):
+    wakes, t3, illo, db = env(cold_policy="spawn", cold_spawn_project_id="p", cold_spawn_max=1)
     illo.wakes = [wake(5, 41)]
-    wakes.tick()
-    [(project, _, message, request_id)] = t3.launched
-    assert project == "project-a" and request_id == "illo-board-wake-5" and "41" in message
-    assert illo.acked == [[5]]
-    # The new thread owns the board thread from now on.
-    t3.open.add("spawned-1")
+    assert wakes.run_once()
+    [(request, (thread, project, message))] = t3.launches.items()
+    assert thread == "spawned-1" and project == "p" and "41" in message and illo.acked == [[5]]
+    # The spawned thread receives later wakes for the board thread.
     illo.wakes = [wake(6, 41)]
-    wakes.tick()
-    assert t3.sent[0][0] == "spawned-1"
-    # A second cold thread waits: the cap allows one spawn per hour.
+    assert wakes.run_once()
+    assert t3.turns[-1][0] == "spawned-1"
+    # The cap counts open spawned threads: a second cold board thread waits.
     illo.wakes = [wake(7, 99)]
-    wakes.tick()
-    assert len(t3.launched) == 1 and illo.acked[-1] == [6]
+    assert wakes.run_once()
+    assert len(t3.launches) == 1 and [7] not in illo.acked
+    # A verified post outranks the spawned fallback.
+    db.post("local-b", 41, "2025-01-01T00:00:00Z")
+    illo.wakes = [wake(8, 41)]
+    assert wakes.run_once()
+    assert t3.turns[-1][0] == "local-b"
 
 
-def test_a_failed_pull_raises_for_backoff(make):
-    wakes, _, illo, _ = make()
-    illo.fail_pull = True
-    with pytest.raises(CollectorError):
-        wakes.tick()
+def test_a_lost_launch_reply_keeps_the_slot_and_reuses_the_request(env):
+    wakes, t3, illo, _ = env(cold_policy="spawn", cold_spawn_project_id="p", cold_spawn_max=1)
+    illo.wakes = [wake(5, 41), wake(6, 42)]
+    t3.lose_launch_reply = True
+    assert not wakes.run_once()
+    assert len(t3.launches) == 1 and illo.acked == []
+    t3.lose_launch_reply = False
+    assert wakes.run_once()
+    # T3 returns the same thread for the same request key. Board thread 42 waits for a slot.
+    assert len(t3.launches) == 1 and illo.acked == [[5]]
 
 
-def test_backoff_grows_with_jitter_and_has_a_cap(make):
-    config = make()[0].config
-    assert wake_delay(config, 0) == 5
+def test_a_failed_ack_after_a_spawn_sends_no_second_turn(env):
+    wakes, t3, illo, _ = env(cold_policy="spawn", cold_spawn_project_id="p")
+    illo.wakes = [wake(5, 41)]
+    illo.fail_ack = True
+    assert not wakes.run_once()
+    illo.fail_ack = False
+    assert wakes.run_once()
+    assert len(t3.launches) == 1 and t3.turns == [] and illo.acked == [[5]]
+
+
+def test_a_wake_for_another_agent_is_never_routed_or_acked(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    illo.wakes = [wake(5, 41, target="agent:build")]
+    assert not wakes.run_once()
+    assert t3.turns == [] and illo.acked == []
+
+
+def test_another_workspace_resets_bindings_and_request_keys(env):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    illo.wakes = [wake(5, 41)]
+    assert wakes.run_once()
+    config = Config(**{**wakes.config.__dict__, "mcp_url": "https://other.example/mcp",
+                       "wake_agents": wakes.config.wake_agents})
+    other = BoardWakes(config, t3, {"desk": illo}, clock=lambda: 1_000_000.0)
+    assert other.state["bindings"] == {} and other.state["done"] == {}
+    assert other.workspace != wakes.workspace
+
+
+def test_one_failing_agent_does_not_back_off_another(env, tmp_path):
+    token = tmp_path / "wake-build"
+    token.write_text("example\n")
+    token.chmod(0o600)
+    wakes, t3, illo, db = env(wake_agents={
+        "desk": {"token_file": str(tmp_path / "wake-token")},
+        "build": {"token_file": str(token), "mcp_server": "illo-build"},
+    })
+    broken = FakeIllo("build")
+    broken.fail_pull = True
+    wakes.clients["build"] = broken
+    wakes.run_due()
+    assert wakes.failures == {"desk": 0, "build": 1}
+    assert wakes.next_at["desk"] == 1_000_000.0 + 5
+    assert wakes.next_at["build"] > wakes.next_at["desk"]
+
+
+def test_backoff_grows_with_jitter_and_stays_under_the_cap():
+    assert backoff(5, 0) == 5
     for failures, base in ((1, 10), (3, 40)):
-        delays = {wake_delay(config, failures) for _ in range(50)}
+        delays = {backoff(5, failures) for _ in range(50)}
         assert all(base * 0.75 <= d <= base * 1.25 for d in delays) and len(delays) > 1
-    assert wake_delay(config, 30) <= module.WAKE_BACKOFF_MAX_S * 1.25
+    assert max(backoff(5, n) for n in (30, 1024, 10**6)) <= BACKOFF_MAX_S
 
 
-def test_wake_tick_runs_on_its_own_timer(make, monkeypatch):
-    wakes = make()[0]
-    now = [0.0]
-    calls = []
+def test_wakes_run_on_their_own_thread_while_the_lane_scan_is_slow(env, monkeypatch):
+    import threading
 
-    class Stop(Exception):
-        pass
+    wakes = env()[0]
+    ticked = threading.Event()
+    monkeypatch.setattr(wakes, "run_due", lambda: (ticked.set(), 5)[1])
+
+    class Collector:
+        def __init__(self):
+            self.wakes = wakes
+
+        def poll(self):
+            # A slow lane scan: the wake thread still runs while this waits.
+            assert ticked.wait(2)
+            raise SystemExit(0)
+
+    stop = threading.Event()
 
     def sleep(seconds):
-        now[0] += seconds
-        if now[0] > 61:
-            raise Stop
+        if stop.is_set():
+            threading.Event().wait()  # Parks the daemon wake thread, idle, after the test.
+        stop.wait(0.01)
 
-    collector = SimpleNamespace(
-        wakes=SimpleNamespace(tick=lambda: calls.append(("wake", now[0]))),
-        poll=lambda: calls.append(("lane", now[0])),
-    )
     monkeypatch.setattr(module, "_code_changed", lambda _: False)
-    with pytest.raises(Stop):
-        run(collector, wakes.config, "x", once=False, clock=lambda: now[0], sleep=sleep)
-    lanes = [t for kind, t in calls if kind == "lane"]
-    ticks = [t for kind, t in calls if kind == "wake"]
-    assert lanes == [0, 30, 60] and len(ticks) == 13
+    try:
+        with pytest.raises(SystemExit):
+            run(Collector(), wakes.config, "x", once=False, sleep=sleep)
+    finally:
+        stop.set()
+
+
+def test_once_runs_the_lane_scan_and_one_wake_round(env, monkeypatch):
+    wakes, t3, illo, db = env()
+    db.post("local-a", 41)
+    illo.wakes = [wake(5, 41)]
+    calls = []
+
+    class Collector:
+        def __init__(self):
+            self.wakes = wakes
+
+        def poll(self):
+            calls.append("lane")
+
+    assert run(Collector(), wakes.config, "x", once=True) == 0
+    assert calls == ["lane"] and illo.acked == [[5]]
 
 
 @pytest.mark.parametrize(("output", "expected"), [
@@ -265,70 +411,30 @@ def test_board_thread_id_reads_each_reply_form(output, expected):
 
 
 def test_receipts_need_a_finished_post_from_a_configured_server():
-    assert board_post_receipt(receipt("t", 3), {"illo"})[:2] == ("illo", 3)
-    assert board_post_receipt(receipt("t", 3, status="failed"), {"illo"}) is None
-    assert board_post_receipt(receipt("t", 3, server="other"), {"illo"}) is None
-    item = receipt("t", 3)
+    assert board_post_receipt(receipt(3), {"illo"})[:2] == ("illo", 3)
+    assert board_post_receipt(receipt(3, status="failed"), {"illo"}) is None
+    assert board_post_receipt(receipt(3, server="other"), {"illo"}) is None
+    item = receipt(3)
     item["toolName"] = "mcp__illo__board_read"
     assert board_post_receipt(item, {"illo"}) is None
     item["toolName"] = "illo.board_post"
     assert board_post_receipt(item, {"illo"})[:2] == ("illo", 3)
 
 
-def t3_database(path, items, *, projects=None):
-    with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, "
-                   "project_id TEXT NOT NULL, archived_at TEXT, deleted_at TEXT)")
-        db.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, "
-                   "thread_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL)")
-        for thread, project in (projects or {"local-a": "p", "local-b": "p", "local-c": "other"}).items():
-            db.execute("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL)",
-                       (thread, project))
-        for n, (thread, item) in enumerate(items):
-            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?)",
-                       (f"item-{n}", thread, item["type"], item["status"], json.dumps(item)))
-
-
-def test_sqlite_scan_binds_incrementally_and_respects_the_project_map(make, tmp_path):
-    path = tmp_path / "statev2.sqlite"
-    t3_database(path, [
-        ("local-a", receipt("local-a", 41, "2026-01-01T00:00:00Z")),
-        ("local-c", receipt("local-c", 42, "2026-01-01T00:00:00Z")),
-        ("local-b", receipt("local-b", 43, "2026-01-01T00:00:00Z", status="running")),
-    ])
-    wakes = make(data_path=path, projects={"p": "acme/app"})[0]
-    wakes.scan_sqlite()
-    assert {k: v["thread"] for k, v in wakes.state["bindings"]["desk"].items()} == {"41": "local-a"}
-    with sqlite3.connect(path) as db:
-        db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?)",
-                   ("item-9", "local-b", "dynamic_tool", "completed",
-                    json.dumps(receipt("local-b", 41, "2026-01-02T00:00:00Z"))))
-    wakes.scan_sqlite()
-    assert wakes.state["bindings"]["desk"]["41"]["thread"] == "local-b"
-
-
-def test_http_projection_supplies_board_post_receipts(make, tmp_path):
-    wakes = make()[0]
-    source = module.T3Source(wakes.config)
-    thread = source._thread(
-        {"id": "local-a", "title": "T", "projectId": "p", "status": "idle"},
-        {"turnItems": [receipt("local-a", 41)], "messages": []},
-    )
-    assert [r[:2] for r in thread.board_posts] == [("illo", 41)]
-
-
 @pytest.mark.parametrize(("overrides", "message"), [
     ({"wake_agents": {}}, "at least one wake agent"),
     ({"cold_policy": "inbox_thread"}, "cold_inbox_thread_id"),
     ({"cold_policy": "spawn"}, "cold_spawn_project_id"),
+    ({"cold_policy": "spawn", "cold_spawn_project_id": "x", "projects": {"p": "a/b"}}, "project map"),
     ({"cold_policy": "always"}, "skip, inbox_thread, or spawn"),
     ({"t3_token_file": None}, "ILLO_T3_TOKEN_FILE"),
+    ({"data_path": None}, "data_path"),
     ({"wake_agents": {"a": {"token_file": "x"}, "b": {"token_file": "y"}}}, "own mcp_server"),
     ({"wake_agents": {"a": {"token_file": "x", "url": "y"}}}, "token_file and mcp_server only"),
 ])
-def test_config_validation(make, overrides, message):
+def test_config_validation(env, overrides, message):
     with pytest.raises(CollectorError, match=message):
-        make(**overrides)
+        env(**overrides)
 
 
 def test_board_wakes_are_off_by_default(tmp_path):

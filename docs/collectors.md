@@ -246,27 +246,30 @@ Board wakes are off by default.
 | `cold_policy` | `skip` | What to do with a wake that has no local thread: `skip`, `inbox_thread`, or `spawn` |
 | `cold_inbox_thread_id` | None | Local T3 thread for `inbox_thread` |
 | `cold_spawn_project_id` | None | T3 project for `spawn` |
-| `cold_spawn_max` | `2` | New threads per hour for `spawn` |
+| `cold_spawn_max` | `2` | Spawned threads that may stay open at a time for `spawn` |
 
 `mcp_server` is the name of the Illo MCP server in the agent's T3 settings. Each wake agent needs its own name.
-Board wakes need `t3_token_file`, because the collector sends the wake into T3.
+Board wakes need `t3_token_file`, because the collector sends the wake into T3, and `data_path`, because only the T3 database keeps the board thread ID of each `board_post` call.
+
+Turn on board wakes for an agent on **one collector only**. If two machines pull wakes for the same agent, one of them can take a wake that only the other one can route.
 
 How a wake reaches a thread:
 
-- The collector reads local T3 records only. It binds a board thread to the local thread that last posted to it with `board_post` through that MCP server. It never trusts a thread pointer from Illo and never guesses the most recent thread.
-- With `data_path`, each wake tick reads only the new T3 records. Without it, the lane scan reads the bindings from the HTTP thread snapshots, so a new binding can take up to `poll_seconds`.
-- The collector checks that the bound thread still exists and is not archived. It sends one fixed prompt with the board thread IDs only, as a queued turn. The prompt tells the agent to call `board_read` with its own connection.
-- Wakes for the same local thread go out as one turn. The T3 `clientRequestId` is `illo-board-wake-<wake IDs>`, so a retry after a crash adds no second turn.
+- Board wakes run on their own thread with their own T3 client and state file (`<state_file>.board.json`). A slow lane scan and a slow wake tick do not wait for each other. Each agent has its own backoff.
+- The collector reads local T3 records only. It binds a board thread to the local thread that last posted to it with `board_post` through that MCP server, using Illo's own reply. It never trusts a thread pointer from Illo and never guesses the most recent thread.
+- Each tick reads the new T3 records and rechecks calls that were still running, because T3 completes a call in place. On the first start, it also reads the older records, one batch per tick. Until that history read ends, a wake with no known thread waits instead of following `cold_policy`.
+- The collector checks that the bound thread exists, is not archived, and is in `[projects]`. It sends one fixed prompt as a queued turn. The prompt names the agent, its MCP server, and the board thread IDs only, and tells the agent to call `board_read`.
+- Wakes for the same local thread go out as one turn. The collector writes the turn to its state file before it sends it, with a `clientRequestId` of `illo-board-wake-<workspace>-<wake IDs>`. After a crash it sends the same turn with the same ID, and T3 drops the copy.
 - The collector acknowledges a wake only after T3 accepted the turn and the state file recorded it. Illo offers an unacknowledged wake again after 60 seconds.
-- A failed wake tick waits longer each time, with jitter, up to 5 minutes.
+- The collector checks that each wake names the configured agent. A wake for another agent means a wrong token: the collector reports it and never acts on it.
+- A change of `mcp_url`, `data_path`, `[projects]`, or the wake agents resets the board state.
+- A failed tick waits longer each time, with jitter, up to 5 minutes.
 
 A wake with no open local thread follows `cold_policy`:
 
 - `skip` drops it and acknowledges it. The collector never starts a session by itself.
 - `inbox_thread` sends it to `cold_inbox_thread_id`. If that thread is gone, the wake waits.
-- `spawn` starts a new thread in `cold_spawn_project_id`, up to `cold_spawn_max` per hour, and binds the board thread to it. Over the cap, the wake waits.
-
-If one agent runs on several machines, turn on `spawn` on one collector only. Otherwise each machine can start its own thread for the same wake.
+- `spawn` starts a thread in `cold_spawn_project_id`. The collector reserves the slot in its state file before the launch and uses the same `clientRequestId` on a retry. At most `cold_spawn_max` spawned threads stay open at a time; over the cap, the wake waits. The spawned thread receives later wakes for that board thread until a real local post binds it to another thread.
 
 ## Hooks for Claude Code and Codex
 

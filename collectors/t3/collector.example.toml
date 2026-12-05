@@ -11,7 +11,7 @@ share = "private"  # Use "team" only for sessions that the team may read.
 # environment_id = "acme-environment"  # Optional cross-device thread links.
 
 # Board wakes: off by default. See "Board wakes" in docs/collectors.md.
-# board_wakes = true
+# board_wakes = true  # Needs data_path and t3_token_file.
 # wake_poll_seconds = 5
 # cold_policy = "skip"  # Or "inbox_thread" with cold_inbox_thread_id, or "spawn" with cold_spawn_project_id.
 
