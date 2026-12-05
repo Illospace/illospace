@@ -13,6 +13,7 @@ import shlex
 import socket
 import sqlite3
 import sys
+import threading
 import time
 import tomllib
 from contextlib import closing
@@ -34,6 +35,7 @@ from collectors.common import (
     code_fingerprint,
     read_token,
 )
+from collectors.t3.board_wakes import COLD_POLICIES, BoardWakes, WakeAgent
 
 # Illo accepts 1,000 lanes in one report. A machine can have more threads than that.
 LANE_BATCH = 500
@@ -56,10 +58,44 @@ class Config:
     owner: str | None = None
     environment_id: str | None = None
     share: str = "private"
+    board_wakes: bool = False
+    wake_poll_seconds: float = 5
+    wake_agents: dict = field(default_factory=dict)
+    cold_policy: str = "skip"
+    cold_inbox_thread_id: str | None = None
+    cold_spawn_project_id: str | None = None
+    cold_spawn_max: int = 2
 
     def __post_init__(self):
         if self.share not in {"private", "team"}:
             raise CollectorError("Set share to private or team.")
+        if not isinstance(self.wake_agents, dict):
+            raise CollectorError("The wake agent map must be a TOML table.")
+        self.wake_agents = {
+            key: value if isinstance(value, WakeAgent) else WakeAgent.parse(key, value)
+            for key, value in self.wake_agents.items()
+        }
+        if self.cold_policy not in COLD_POLICIES:
+            raise CollectorError("Set cold_policy to skip, inbox_thread, or spawn.")
+        if self.wake_poll_seconds <= 0 or self.cold_spawn_max < 1:
+            raise CollectorError("The wake poll time and the spawn cap must be positive.")
+        if not self.board_wakes:
+            return
+        if not self.wake_agents:
+            raise CollectorError("Board wakes need at least one wake agent with its wake token.")
+        if len({agent.mcp_server for agent in self.wake_agents.values()}) != len(self.wake_agents):
+            raise CollectorError("Give each wake agent its own mcp_server name.")
+        if not self.t3_token_file:
+            raise CollectorError("Board wakes need ILLO_T3_TOKEN_FILE to send to T3.")
+        if not self.data_path:
+            # HTTP snapshots drop the board thread ID from tool results. Only the database has it.
+            raise CollectorError("Board wakes need data_path to read local T3 records.")
+        if self.cold_policy == "inbox_thread" and not self.cold_inbox_thread_id:
+            raise CollectorError("The inbox_thread policy needs cold_inbox_thread_id.")
+        if self.cold_policy == "spawn" and not self.cold_spawn_project_id:
+            raise CollectorError("The spawn policy needs cold_spawn_project_id.")
+        if self.cold_policy == "spawn" and self.cold_spawn_project_id not in self.projects:
+            raise CollectorError("Put cold_spawn_project_id in the project map.")
 
     @classmethod
     def load(cls, path: Path | None = None) -> Config:
@@ -85,6 +121,7 @@ class Config:
             if values.get(key):
                 values[key] = Path(values[key]).expanduser()
         values["poll_seconds"] = float(values.get("poll_seconds", 30))
+        values["wake_poll_seconds"] = float(values.get("wake_poll_seconds", 5))
         if values["poll_seconds"] <= 0:
             raise CollectorError("The poll time must be positive.")
         if not values.get("mcp_url") or not values.get("token_file"):
@@ -601,6 +638,69 @@ class T3Source:
                 "The read-only T3 database is unavailable or its schema changed."
             ) from error
 
+    def _thread_row(self, thread_id: str | None):
+        if not thread_id or not self.config.data_path:
+            return None
+        path = self.config.data_path
+        if path.is_dir():
+            path = path / "userdata/statev2.sqlite"
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                return connection.execute(
+                    "SELECT project_id, archived_at FROM orchestration_v2_projection_threads "
+                    "WHERE thread_id=? AND deleted_at IS NULL",
+                    (thread_id,),
+                ).fetchone()
+        except sqlite3.Error as error:
+            raise CollectorError("The read-only T3 database is unavailable.") from error
+
+    def thread_states(self, thread_ids: list[str]) -> dict[str, bool]:
+        """Map each existing local thread to True when it is open. Uses one connection."""
+        result: dict[str, bool] = {}
+        if not thread_ids or not self.config.data_path:
+            return result
+        path = self.config.data_path
+        if path.is_dir():
+            path = path / "userdata/statev2.sqlite"
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                for start in range(0, len(thread_ids), 500):
+                    chunk = thread_ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for thread_id, project, archived in connection.execute(
+                        "SELECT thread_id, project_id, archived_at FROM orchestration_v2_projection_threads "
+                        f"WHERE deleted_at IS NULL AND thread_id IN ({marks})", chunk,
+                    ):
+                        result[thread_id] = archived is None and (
+                            not self.config.projects or project in self.config.projects)
+        except sqlite3.Error as error:
+            raise CollectorError("The read-only T3 database is unavailable.") from error
+        return result
+
+    def thread_open(self, thread_id: str | None) -> bool:
+        """True when the local thread exists, is not archived, and is in the project map."""
+        row = self._thread_row(thread_id)
+        return bool(row) and row[1] is None and (not self.config.projects or row[0] in self.config.projects)
+
+    def send(self, thread_id: str, message: str, request_id: str) -> None:
+        if not self.token:
+            raise CollectorError("Set ILLO_T3_TOKEN_FILE before board wake delivery.")
+        # T3 drops a repeated clientRequestId, so a retry never adds a second turn.
+        self.mcp.call("t3_thread_send", {
+            "threadId": thread_id, "message": message, "mode": "queue", "clientRequestId": request_id,
+        })
+
+    def launch(self, project_id: str, title: str, message: str, request_id: str) -> str | None:
+        if not self.token:
+            raise CollectorError("Set ILLO_T3_TOKEN_FILE before board wake delivery.")
+        result = self.mcp.call("t3_thread_launch", {
+            "projectId": project_id, "title": title, "message": message, "clientRequestId": request_id,
+        })
+        if isinstance(result, dict):
+            value = result.get("threadId") or (result.get("thread") or {}).get("threadId")
+            return value if isinstance(value, str) else None
+        return None
+
     def deliver(self, thread: Thread, pending: Pending, answer: dict, message: str) -> None:
         if not self.token:
             raise CollectorError("Set ILLO_T3_TOKEN_FILE before answer delivery.")
@@ -638,6 +738,8 @@ class Collector:
         self.state.setdefault("lanes", {})
         self.state.setdefault("asks", {})
         self.state.setdefault("delivered", {})
+        # Board wakes use their own T3 client and state file, because they run on another thread.
+        self.wakes = BoardWakes(config, T3Source(config)) if config.board_wakes else None
 
     def save(self) -> None:
         atomic_json(self.config.state_file, self.state)
@@ -841,6 +943,50 @@ def _code_changed(loaded_fingerprint: str) -> bool:
         return False
 
 
+def _poll_once(collector: Collector, loaded_fingerprint: str, once: bool) -> int | None:
+    try:
+        collector.poll()
+    except (CollectorError, KeyError, TypeError, ValueError, OSError):
+        print("The collector poll failed. Check the config and the local sources.", file=sys.stderr)
+        if once:
+            return 1
+    if not once and _code_changed(loaded_fingerprint):
+        print(
+            "The collector code changed. The collector stops so that its service "
+            "starts the new code.",
+            file=sys.stderr,
+        )
+        return RESTART_EXIT
+    return None
+
+
+def run(collector: Collector, config: Config, loaded_fingerprint: str, *, once: bool,
+        sleep=None) -> int:
+    """Run the lane scan every poll_seconds. Board wakes run on their own thread."""
+    sleep = sleep or time.sleep
+    if once:
+        code = _poll_once(collector, loaded_fingerprint, once)
+        if collector.wakes and not collector.wakes.run_once():
+            return 1
+        return code or 0
+    if collector.wakes:
+        threading.Thread(target=_wake_loop, args=(collector.wakes, sleep), daemon=True).start()
+    while True:
+        if (code := _poll_once(collector, loaded_fingerprint, once)) is not None:
+            return code
+        sleep(config.poll_seconds)
+
+
+def _wake_loop(wakes: BoardWakes, sleep) -> None:
+    while True:
+        try:
+            delay = wakes.run_due()
+        except Exception:  # noqa: BLE001 - the wake thread must outlive any single failure.
+            print("The board wake thread hit an error. It tries again soon.", file=sys.stderr)
+            delay = 5
+        sleep(delay)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
@@ -860,26 +1006,7 @@ def main() -> int:
             mcp = MCPClient(config.mcp_url, read_token(config.token_file))
             collector = Collector(config, source, mcp)
             loaded_fingerprint = CODE_VERSION.split("+", 1)[1]
-            while True:
-                try:
-                    collector.poll()
-                except (CollectorError, KeyError, TypeError, ValueError, OSError):
-                    print(
-                        "The collector poll failed. Check the config and the local sources.",
-                        file=sys.stderr,
-                    )
-                    if args.once:
-                        return 1
-                if args.once:
-                    return 0
-                if _code_changed(loaded_fingerprint):
-                    print(
-                        "The collector code changed. The collector stops so that its service "
-                        "starts the new code.",
-                        file=sys.stderr,
-                    )
-                    return RESTART_EXIT
-                time.sleep(config.poll_seconds)
+            return run(collector, config, loaded_fingerprint, once=args.once)
     except (CollectorError, OSError, ValueError, TypeError) as error:
         print(
             str(error) if isinstance(error, CollectorError) else "The collector setup failed.",
