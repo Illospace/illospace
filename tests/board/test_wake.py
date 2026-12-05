@@ -19,7 +19,7 @@ from illo.asks import actions
 from illo.board import wake
 from illo.connectors.github_client import GitHubAppRequired, GitHubClient
 from illo.db import all_rows, migrate, one
-from illo.ledger import kv
+from illo.ledger import board, kv
 from illo.routines import scheduler
 from illo.routines.scheduler import Scheduler
 from illo.vault import Vault
@@ -515,7 +515,7 @@ async def test_webhook_checks_the_linked_task_holder(wake_ctx, client, task, que
     async with wake_ctx.pool.connection() as conn:
         await conn.execute("UPDATE tasks SET holder=%s WHERE id=%s", (STUDIO, task_id))
     sender = await client()
-    post = await sender.call("board_post", {"task_id": task_id, "text": "Task update"})
+    post = await sender.call("board_post", {"task_id": task_id, "kind": "question", "text": "Task update"})
     [row] = await outbox(wake_ctx)
     assert row["post_id"] == post["post_id"] and row["target_ref"] == STUDIO
     if change_holder:
@@ -693,3 +693,329 @@ async def test_m2_schema_accepts_m1_writes_after_rollback(pool, tmp_path):
             await conn.execute("RESET search_path")
             await conn.execute("DROP SCHEMA IF EXISTS board_wake_upgrade CASCADE")
             await conn.commit()
+
+
+
+def test_board_wake_config_decouples_from_task_wake(wake_ctx):
+    from pydantic import ValidationError
+
+    from illo.board import packet
+
+    worker = Agent.model_validate({
+        "key": "worker",
+        "name": "Worker",
+        "owner": "ada",
+        "wake": {
+            "type": "github_issue",
+            "assignee": "worker-bot",
+            "repos": ["acme/app"],
+        },
+        "board_wake": {
+            "type": "webhook",
+            "url": "https://agents.example.com/board",
+            "secret": "board-secret",
+        },
+    })
+    poller = Agent.model_validate({
+        "key": "poller",
+        "name": "Poller",
+        "owner": "ada",
+        "wake": {
+            "type": "github_issue",
+            "assignee": "worker-bot",
+            "repos": ["acme/app"],
+        },
+        "board_wake": {"type": "poll"},
+    })
+    muted = Agent.model_validate({
+        "key": "muted",
+        "name": "Muted",
+        "owner": "ben",
+        "wake": {"type": "webhook", "url": "https://agents.example.com/task"},
+        "board_wake": {"type": "none"},
+    })
+    wake_ctx.workspace.agents.extend([worker, poller, muted])
+
+    assert worker.wake.type == "github_issue"
+    assert worker.effective_board_wake().type == "webhook"
+    assert str(worker.effective_board_wake().url) == "https://agents.example.com/board"
+    assert worker.can_act_for_owner() is False
+    assert packet.wakeable(wake_ctx.workspace, "agent:worker") is True
+
+    assert poller.can_act_for_owner() is False
+    assert poller.effective_board_wake().type == "poll"
+    assert packet.wakeable(wake_ctx.workspace, "agent:poller") is False
+
+    assert muted.effective_board_wake().type == "none"
+    assert packet.wakeable(wake_ctx.workspace, "agent:muted") is False
+
+    for bad in (
+        {"type": "webhook"},
+        {"type": "webhook", "url": "http://agents.example.com/board"},
+        {"type": "webhook", "url": "https://user:pass@agents.example.com/board"},
+        {"type": "none", "url": "https://agents.example.com/board"},
+        {"type": "poll", "secret": "s"},
+    ):
+        with pytest.raises(ValidationError):
+            Agent.model_validate({
+                "key": "bad",
+                "name": "Bad",
+                "owner": "ada",
+                "board_wake": bad,
+            })
+
+
+async def test_board_wake_uses_explicit_board_wake_url_and_secret(wake_ctx, client, queue_webhook):
+    wake_ctx.config.vault_key = SecretStr(Fernet.generate_key().decode())
+    wake_ctx.workspace.agents.append(Agent.model_validate({
+        "key": "dual",
+        "name": "Dual wake agent",
+        "owner": "ben",
+        "wake": {
+            "type": "github_issue",
+            "assignee": "dual-bot",
+            "repos": ["acme/app"],
+        },
+        "board_wake": {
+            "type": "webhook",
+            "url": "https://agents.example.com/dual-board",
+            "secret": "dual-board-secret",
+        },
+    }))
+    async with wake_ctx.pool.connection() as conn:
+        await Vault(wake_ctx.config.vault_key.get_secret_value()).set(
+            conn, "dual-board-secret", "board-signing-key",
+        )
+    ada = await client()
+    await ada.call("board_post", {"title": "Dual", "text": "Ping", "mentions": ["agent:dual"]})
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    wake_ctx.wake_transport = httpx.MockTransport(receive)
+    await wake.drain(wake_ctx)
+    [req] = requests
+    assert req.url.path == "/dual-board" and req.headers["host"] == "agents.example.com"
+    expected = "sha256=" + hmac.digest(b"board-signing-key", req.content, "sha256").hex()
+    assert req.headers["X-Illo-Signature"] == expected
+
+    # board_wake: none suppresses board wakes even when task wake is webhook.
+    studio = next(a for a in wake_ctx.workspace.agents if a.key == "studio")
+    from illo.workspace import BoardWakeConfig
+
+    studio.board_wake = BoardWakeConfig(type="none")
+    await ada.call("board_post", {"title": "Muted", "text": "Ping", "mentions": [STUDIO]})
+    rows = await outbox(wake_ctx)
+    assert [r["target_ref"] for r in rows] == ["agent:dual"]
+
+
+@pytest.mark.parametrize("mode", ["person_decision", "rule_decision", "coordinator_answer", "agent_answer"])
+async def test_unmentioned_reply_wakes_asking_agent_without_task_holder(wake_ctx, client, queue_webhook, mode):
+    wake_ctx.workspace.config.board.wake_github = False
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    studio_client = await client("ben", agent="studio")
+    ada = await client("ada")
+
+    if mode in {"person_decision", "rule_decision"}:
+        asked = await studio_client.call("board_post", {
+            "title": "Decision",
+            "ticket_url": TICKET,
+            "kind": "decision_needed",
+            "text": "Should we deploy?",
+            "mentions": ["person:ada"],
+            "question": "Deploy now?",
+            "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
+            "recommended": "yes",
+        })
+        async with wake_ctx.pool.connection() as conn:
+            if mode == "person_decision":
+                ask = await one(conn, """
+                    UPDATE asks SET state='answered',answer_option='yes',answer_text='Go ahead',
+                        answered_via='person',answered_by_person_id=%s,answered_at=now()
+                    WHERE id=%s RETURNING *
+                """, (ada.person_id, asked["ask_id"]))
+            else:
+                rule = await one(conn, """
+                    INSERT INTO rules (owner_person_id,scope,kind,text,origin)
+                    VALUES (%s,'person','standing_answer','Auto yes','card') RETURNING id
+                """, (ada.person_id,))
+                ask = await one(conn, """
+                    UPDATE asks SET state='answered',answer_option='yes',answer_text='Auto yes',
+                        answered_via='rule',rule_id=%s,answered_at=now()
+                    WHERE id=%s RETURNING *
+                """, (rule["id"], asked["ask_id"]))
+            reply_post_id = await board.record_decision(conn, ask, workspace=wake_ctx.workspace)
+    else:
+        asked = await studio_client.call("board_post", {
+            "title": "Question",
+            "ticket_url": TICKET,
+            "kind": "question",
+            "text": "Which port?",
+        })
+        if mode == "coordinator_answer":
+            async with wake_ctx.pool.connection() as conn:
+                reply = await board.system_post(
+                    conn, asked["thread_id"], "Use port 8484.",
+                    kind="answer", purpose="answer", episode_id=1,
+                    source_ref="coord:1:answer:1", workspace=wake_ctx.workspace,
+                    reply_to_post_id=asked["post_id"],
+                )
+                reply_post_id = reply["id"]
+        else:
+            other = await client("ada", agent="build")
+            reply = await other.call("board_post", {
+                "thread_id": asked["thread_id"],
+                "kind": "answer",
+                "reply_to_post_id": asked["post_id"],
+                "text": "Use port 8484.",
+            })
+            reply_post_id = reply["post_id"]
+
+    [row] = await outbox(wake_ctx)
+    assert row["target_kind"] == "webhook"
+    assert row["target_ref"] == STUDIO
+    assert row["post_id"] == reply_post_id
+    assert row["payload"] == {"reply_owner_id": studio_client.person_id}
+
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    wake_ctx.wake_transport = httpx.MockTransport(receive)
+    await wake.drain(wake_ctx)
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["post_id"] == reply_post_id
+
+
+@pytest.mark.parametrize("change", ["transfer", "revoked", "resolved"])
+async def test_reply_author_wake_rechecks_live_access(wake_ctx, client, queue_webhook, change):
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    studio_client = await client("ben", agent="studio")
+    other = await client("ada", agent="build")
+    asked = await studio_client.call("board_post", {
+        "title": "Question", "kind": "question", "text": "Which port?",
+    })
+    await other.call("board_post", {
+        "thread_id": asked["thread_id"], "kind": "answer",
+        "reply_to_post_id": asked["post_id"], "text": "8484",
+    })
+    assert len(await outbox(wake_ctx)) == 1
+    if change == "transfer":
+        studio.owner = "ada"
+    elif change == "revoked":
+        async with wake_ctx.pool.connection() as conn:
+            await conn.execute("UPDATE tokens SET revoked_at=now() WHERE id=%s", (studio_client.token_id,))
+    else:
+        async with wake_ctx.pool.connection() as conn:
+            await conn.execute("UPDATE board_threads SET state='resolved' WHERE id=%s", (asked["thread_id"],))
+
+    wake_ctx.wake_transport = httpx.MockTransport(lambda request: pytest.fail("Made an HTTP request"))
+    await wake.drain(wake_ctx)
+    [row] = await outbox(wake_ctx)
+    assert row["finished_at"] and row["last_error"] == wake.THREAD_UNAVAILABLE
+
+
+async def test_pending_wakes_coalesce_per_thread_without_mutating_inflight(wake_ctx, client, queue_webhook):
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    ada = await client("ada")
+
+    p1 = await ada.call("board_post", {"title": "Burst", "text": "One", "mentions": [STUDIO]})
+    await ada.call("board_post", {"thread_id": p1["thread_id"], "text": "Two", "mentions": [STUDIO]})
+    p3 = await ada.call("board_post", {"thread_id": p1["thread_id"], "text": "Three", "mentions": [STUDIO]})
+    other_thread = await ada.call("board_post", {"title": "Separate", "text": "Other", "mentions": [STUDIO]})
+
+    rows = await outbox(wake_ctx)
+    assert [(r["thread_id"], r["post_id"]) for r in rows] == [
+        (p1["thread_id"], p3["post_id"]),
+        (other_thread["thread_id"], other_thread["post_id"]),
+    ]
+
+    # Put the first row into retry backoff, then post again: coalescing resets attempts and due_at.
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("""
+            UPDATE board_wakes SET attempts=2, due_at=now()+interval '10 seconds', last_error='retry'
+            WHERE thread_id=%s
+        """, (p1["thread_id"],))
+    p4 = await ada.call("board_post", {"thread_id": p1["thread_id"], "text": "Four", "mentions": [STUDIO]})
+    rows = await outbox(wake_ctx)
+    first_row = next(r for r in rows if r["thread_id"] == p1["thread_id"])
+    assert first_row["post_id"] == p4["post_id"]
+    assert first_row["attempts"] == 0 and first_row["last_error"] is None
+
+    # Lease both pending rows; posting to thread 1 while its wake is in-flight inserts a new row.
+    claimed_a = await wake._claim(wake_ctx)
+    claimed_b = await wake._claim(wake_ctx)
+    claimed_first = next(c for c in (claimed_a, claimed_b) if c["thread_id"] == p1["thread_id"])
+    assert claimed_first["post_id"] == p4["post_id"]
+
+    p5 = await ada.call("board_post", {"thread_id": p1["thread_id"], "text": "Five", "mentions": [STUDIO]})
+    thread_rows = [r for r in await outbox(wake_ctx) if r["thread_id"] == p1["thread_id"]]
+    assert [r["post_id"] for r in thread_rows] == [p4["post_id"], p5["post_id"]]
+    assert thread_rows[0]["lease_id"] == claimed_first["lease_id"]
+    assert thread_rows[1]["lease_id"] is None
+
+
+async def test_turn_cap_suppresses_final_agent_wake_until_human_resets(wake_ctx, client, queue_webhook):
+    wake_ctx.workspace.config.board.max_consecutive_agent_posts = 2
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    worker = await client("ada", agent="build")
+
+    p1 = await worker.call("board_post", {"title": "Loop", "text": "Turn 1", "mentions": [STUDIO]})
+    assert len(await outbox(wake_ctx)) == 1
+    wake_ctx.wake_transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    await wake.drain(wake_ctx)
+
+    # Turn 2 hits max_consecutive_agent_posts=2: no agent wake should be enqueued.
+    await worker.call("board_post", {"thread_id": p1["thread_id"], "text": "Turn 2", "mentions": [STUDIO]})
+    rows = await outbox(wake_ctx)
+    assert len(rows) == 1 and rows[0]["finished_at"] is not None
+
+    # Human reply resets consecutive_agent_posts and wakes the agent again.
+    async with wake_ctx.pool.connection() as conn:
+        ada_person = await one(conn, "SELECT * FROM people WHERE key='ada'")
+        await board.human_post(
+            conn, workspace=wake_ctx.workspace, person=ada_person,
+            thread_id=p1["thread_id"], text="Continue", reply_to_post_id=None,
+            source_ref="web:continue", via="web",
+        )
+    p3 = await worker.call("board_post", {"thread_id": p1["thread_id"], "text": "Turn 1 again", "mentions": [STUDIO]})
+    rows = await outbox(wake_ctx)
+    assert len(rows) == 2 and rows[-1]["post_id"] == p3["post_id"]
+
+
+async def test_unmentioned_holder_wakes_only_on_actionable_kinds_or_human(wake_ctx, client, task, queue_webhook):
+    task_id = await task()
+    studio = next(agent for agent in wake_ctx.workspace.agents if agent.key == "studio")
+    studio.wake.secret = None
+    async with wake_ctx.pool.connection() as conn:
+        await conn.execute("UPDATE tasks SET holder=%s WHERE id=%s", (STUDIO, task_id))
+    worker = await client("ada", agent="build")
+
+    first = await worker.call("board_post", {"task_id": task_id, "kind": "message", "text": "Status chatter"})
+    await worker.call("board_post", {"thread_id": first["thread_id"], "kind": "finding", "text": "Minor note"})
+    assert await outbox(wake_ctx) == []
+
+    handoff = await worker.call("board_post", {"thread_id": first["thread_id"], "kind": "handoff", "text": "Over to you"})
+    [row] = await outbox(wake_ctx)
+    assert row["post_id"] == handoff["post_id"] and row["target_ref"] == STUDIO
+
+    wake_ctx.wake_transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    await wake.drain(wake_ctx)
+
+    async with wake_ctx.pool.connection() as conn:
+        ada_person = await one(conn, "SELECT * FROM people WHERE key='ada'")
+        human = await board.human_post(
+            conn, workspace=wake_ctx.workspace, person=ada_person,
+            thread_id=first["thread_id"], text="Human message", reply_to_post_id=None,
+            source_ref="web:holder-msg", via="web",
+        )
+    rows = await outbox(wake_ctx)
+    assert len(rows) == 2 and rows[-1]["post_id"] == human["post_id"] and rows[-1]["target_ref"] == STUDIO

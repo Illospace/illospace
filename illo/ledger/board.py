@@ -527,9 +527,10 @@ async def post(conn, *, workspace, token, text, kind="message", thread_id=None, 
             (thread["id"], row["id"], list(recipients), list(recipients.values())))
     if kind == "answer" and reply_to_post_id is not None:
         await _ack(conn, reader, "m.post_id=%(reply)s", {"reply": reply_to_post_id})
-    await conn.execute("""UPDATE board_threads SET last_post_at=clock_timestamp(),
+    updated = await one(conn, """UPDATE board_threads SET last_post_at=clock_timestamp(),
         updated_at=clock_timestamp(),consecutive_agent_posts=consecutive_agent_posts+1
-        WHERE id=%s""", (thread["id"],))
+        WHERE id=%s RETURNING consecutive_agent_posts""", (thread["id"],))
+    thread = {**thread, "consecutive_agent_posts": updated["consecutive_agent_posts"]}
     await enqueue_for_post(conn, workspace, thread=thread, post=row)
     await _record_mutation(conn, reader)
     if files:

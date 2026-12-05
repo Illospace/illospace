@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    HttpUrl,
     PrivateAttr,
     SerializeAsAny,
     ValidationError,
@@ -567,6 +568,24 @@ class Wake(Model):
     type: str = Field(default="none", min_length=1)
 
 
+class BoardWakeConfig(Model):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["none", "poll", "webhook"] = "none"
+    url: HttpUrl | None = None
+    secret: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_board_wake(self):
+        if self.type == "webhook":
+            if self.url is None:
+                raise ValueError("Webhook board wake requires a url")
+            if self.url.scheme != "https" or self.url.username or self.url.password:
+                raise ValueError("Use an HTTPS address without credentials")
+        elif self.url is not None or self.secret is not None:
+            raise ValueError("Only webhook board wakes accept url or secret")
+        return self
+
+
 class Agent(Model):
     key: str = Field(pattern=r"^[a-z][a-z0-9_-]*$")
     name: str = Field(min_length=1)
@@ -574,6 +593,7 @@ class Agent(Model):
     kind: str = "other"
     good_at: str = ""
     wake: SerializeAsAny[Wake] = Field(default_factory=Wake)
+    board_wake: BoardWakeConfig | None = None
     acts_for_owner: bool | None = None
 
     @model_validator(mode="after")
@@ -583,6 +603,11 @@ class Agent(Model):
         if self.wake.type in wake_types:
             self.wake = wake_types[self.wake.type][0].model_validate(self.wake.model_dump())
         return self
+
+    def effective_board_wake(self) -> BoardWakeConfig | Wake:
+        if self.board_wake is not None:
+            return self.board_wake
+        return self.wake
 
     def can_act_for_owner(self) -> bool:
         if self.acts_for_owner is not None:
