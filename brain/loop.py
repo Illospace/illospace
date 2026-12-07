@@ -35,11 +35,33 @@ LIMIT_INSTRUCTION = (
     "Say plainly what you did not check."
 )
 LIMIT_RESULT = "The tool limit is reached. This tool did not run."
+MIN_WARN_TOOL_CALLS = 8
+MAX_WARN_REMAINING = 8
+ZERO_REMAINING_INSTRUCTION = (
+    "You have no tool calls left in this run. Answer now from the results that you have "
+    "without calling any more tools, and say plainly what you did not check."
+)
 NO_FINAL_ANSWER = 'I reached my step limit before I had an answer. Ask again with a narrower question.'
 IMAGES_REFUSED = "\n\nThe images could not be shown. The model provider refused them."
 # A wire can see output before it is safe to release it as an event.
 OUTPUT = object()
 IMAGES_DROPPED = object()
+
+
+def budget_warning(tool_calls: int, max_tool_calls: int) -> str | None:
+    """Return a wind-down instruction when a multi-step run nears its tool-call limit."""
+    if max_tool_calls < MIN_WARN_TOOL_CALLS:
+        return None
+    remaining = max_tool_calls - tool_calls
+    if remaining <= 0:
+        return ZERO_REMAINING_INSTRUCTION
+    if remaining <= min(MAX_WARN_REMAINING, max_tool_calls // 4):
+        noun = "tool call" if remaining == 1 else "tool calls"
+        return (
+            f"You have {remaining} {noun} left in this run. "
+            "Wrap up research and perform any requested action now, or answer from what you have."
+        )
+    return None
 
 
 @dataclass
@@ -195,6 +217,8 @@ async def conversation(
     subscription_limit = None
     tool_calls = 0
     limited = False
+    warned_low = False
+    warned_zero = False
     images_used = bool(request.images)
     while True:
         turn_usage = {}
@@ -267,6 +291,14 @@ async def conversation(
             wire.add_result(call, await execute(session, request, call, run_flags=wire.reads_run_flags))
         if limited:
             wire.add_instruction(LIMIT_INSTRUCTION)
+        elif not request.smoke and (warning := budget_warning(tool_calls, request.max_tool_calls)):
+            if tool_calls >= request.max_tool_calls:
+                if not warned_zero:
+                    warned_zero = True
+                    wire.add_instruction(warning)
+            elif not warned_low:
+                warned_low = True
+                wire.add_instruction(warning)
 
 
 async def run(
