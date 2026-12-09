@@ -283,6 +283,11 @@ def _draft_summary(row, workspace, now):
         issue = content.get("github_issue") or {}
         title = f"Comment on {repo_short}#{args.get('number')}"
         link = link or issue.get("link", "")
+    elif kind == "github_close_issue":
+        repo_short = str(args.get("repo", "")).split("/")[-1]
+        issue = content.get("github_issue") or {}
+        title = f"Close {repo_short}#{args.get('number')} ({args.get('reason', 'completed')})"
+        link = link or issue.get("link", "")
     elif kind == "slack_post_channel":
         channel_id = args.get("channel", "")
         configured = workspace.config.slack.channel(channel_id) if channel_id else None

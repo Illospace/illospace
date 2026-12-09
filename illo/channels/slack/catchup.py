@@ -296,7 +296,7 @@ async def catch_up(ctx, intake, gap_start: float, gap_end: float) -> CatchupResu
                 continue
             result.recent += 1
             with private_io():
-                outcome = await receive_with_retry(intake, {"type": "event_callback", "event": event})
+                outcome = await receive_with_retry(intake, {"type": "event_callback", "event": event}, coalesce=False)
             if outcome and outcome.get("duplicate"):
                 # A live event can reach the gateway after the check above.
                 result.recent -= 1

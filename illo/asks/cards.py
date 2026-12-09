@@ -275,7 +275,7 @@ def draft_preview(draft: dict) -> str | None:
         from illo.connectors.chat import preview
 
         return preview(draft["kind"], content["arguments"])[0]
-    if draft.get("kind") in {"github_assign_issue", "github_comment_issue"}:
+    if draft.get("kind") in {"github_assign_issue", "github_comment_issue", "github_close_issue"}:
         if not content.get("github_issue"):
             return None
         text = github_preview(draft)
@@ -357,6 +357,12 @@ def github_preview(draft):
             f"Assign {link} to `{visible_escape(args['assignee'])}`?",
             quoted_title, repo, current,
         ])
+    if draft["kind"] == "github_close_issue":
+        reason = visible_escape(args.get("reason", "completed"))
+        lines = [f"Close {link} as `{reason}`?", quoted_title, repo, current]
+        if args.get("comment"):
+            lines.append("> " + visible_escape(args["comment"]).replace("\n", "\n> "))
+        return "\n".join(lines)
     return "\n".join([
         f"Comment on {link}?", quoted_title, repo, current,
         "> " + visible_escape(args["body"]).replace("\n", "\n> "),
@@ -491,9 +497,11 @@ def outside_ticket_channel_blocks(draft: dict, body_text: str) -> list[dict]:
 def draft_fallback(draft):
     if draft.get("kind") in {"connect_propose_mcp", "connect_allow_tools", "connect_remove", "connect_data_policy"}:
         return draft_preview(draft)
-    if draft.get("kind") in {"github_assign_issue", "github_comment_issue"}:
+    if draft.get("kind") in {"github_assign_issue", "github_comment_issue", "github_close_issue"}:
         args = draft["content"]["arguments"]
-        verb = "Assign" if draft["kind"] == "github_assign_issue" else "Comment on"
+        verb = ("Assign" if draft["kind"] == "github_assign_issue"
+                else "Close" if draft["kind"] == "github_close_issue"
+                else "Comment on")
         return f"{verb} {args['repo'].split('/')[-1]}#{args['number']}?"
     if draft.get("kind") == "slack_post_channel":
         channel = (draft["content"].get("arguments") or {}).get("channel", draft["destination"])
@@ -515,15 +523,18 @@ def github_card(draft, text):
     blocks = github_sections(text)
     notice = draft["content"].get("outside_ticket")
     assign = draft["kind"] == "github_assign_issue"
+    close = draft["kind"] == "github_close_issue"
     if draft["state"] == "pending":
-        approve = f"Assign to {visible_escape(notice['owner'])}" if notice else ("Assign" if assign else "Send")
-        reject = "Leave it" if notice else ("Do not assign" if assign else "Do not send")
+        approve = (f"Assign to {visible_escape(notice['owner'])}" if notice
+                   else "Assign" if assign else "Close" if close else "Send")
+        reject = ("Leave it" if notice
+                  else "Do not assign" if assign else "Do not close" if close else "Do not send")
         blocks.append({"type": "actions", "elements": [
             button(approve, f"draft:{draft['id']}:approve", True),
             button(reject, f"draft:{draft['id']}:reject")]})
     elif draft["state"] == "sent":
         blocks.append(section(f"Assigned to {visible_escape(notice['owner'])}." if notice
-                              else ("Assigned." if assign else "Sent")))
+                              else "Assigned." if assign else "Closed." if close else "Sent"))
     elif draft["state"] == "approved":
         blocks.append(section("Delivery could not be confirmed. Check the destination."
                               if draft.get("send_error") else "Send approved. Delivery waits for confirmation."))
@@ -554,7 +565,7 @@ def draft_card(draft: dict) -> list[dict]:
             blocks.append(section({"sent": "The request is complete. Read the DM for the result.", "approved": "The action is approved.",
                                    "rejected": "The action is not approved."}.get(draft["state"], "This card expired.")))
         return blocks
-    if text is not None and draft.get("kind") in {"github_assign_issue", "github_comment_issue"}:
+    if text is not None and draft.get("kind") in {"github_assign_issue", "github_comment_issue", "github_close_issue"}:
         return github_card(draft, text)
     if text is not None and draft.get("kind") in {"slack_post_channel", "slack_send_dm"}:
         return slack_post_card(draft, text)

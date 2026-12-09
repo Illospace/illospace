@@ -13,7 +13,7 @@ from illo.tools.registry import ToolContext
 from illo.vault import Vault
 
 WRITE_TOOLS = frozenset({
-    "github_create_issue", "github_assign_issue", "github_comment_issue",
+    "github_create_issue", "github_assign_issue", "github_comment_issue", "github_close_issue",
 })
 
 
@@ -174,6 +174,7 @@ async def setup(ctx) -> None:
         "github_create_issue",
         "github_assign_issue",
         "github_comment_issue",
+        "github_close_issue",
     ):
         ctx.draft_performers[name] = perform_draft
 

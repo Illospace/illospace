@@ -12,6 +12,7 @@ from illo.channels.slack.formatting import mrkdwn
 from illo.db import all_rows, one
 from illo.ledger import audit, kv, people, sensors
 from illo.ledger import tasks as ledger
+from illo.tasks.pages.markdown import _visible
 from illo.tasks.release import in_window
 from illo.tools._format import data_text, json_text
 
@@ -39,19 +40,6 @@ def notice(ctx, row, text):
 def state_label(state):
     return {"todo": "to do", "working": "in work", "review": "in review",
             "done": "done", "cancelled": "cancelled"}[state]
-
-
-def _visible(text):
-    """Remove hidden HTML comments in one pass. A ticket comment uses them as markers for machines."""
-    parts, at = [], 0
-    while (start := text.find("<!--", at)) != -1:
-        end = text.find("-->", start + 4)
-        if end == -1:
-            break
-        parts.append(text[at:start])
-        at = end + 3
-    parts.append(text[at:])
-    return "".join(parts).strip()
 
 
 def agent_message(event):
@@ -248,17 +236,17 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
                      (reminder_counts is not None and reminder_counts[target] >= 5)):
         # Not an error: the pending marker stays, and a later tick sends the reminder.
         return
-    # The thread starts only when the task needs a person: a question, returned work,
-    # or a hand-over from someone else. A read never starts it.
+    # The thread starts only when the task needs a person: a question, work waiting for review,
+    # or a hand-over from someone else. Auto-completed work and reads never start a channel thread.
     handed = [e for e in events if e["kind"] == "handed" and target
               and e["data"].get("holder") == target and e["actor"] != target]
-    needs_person = handed or reminder or any(
+    needs_thread = handed or any(
         (e["kind"] == "question" and not e["data"].get("routed_to_board"))
-        or e["kind"] == "returned"
+        or (e["kind"] == "returned" and row["state"] == "review")
         or (e["kind"] == "wake_failed" and e["data"].get("final"))
         or e["data"].get("escalated") or e["data"].get("notify") for e in events) or (
         row["state"] == "review" and target)
-    if not row["slack_ts"] and not needs_person:
+    if not row["slack_ts"] and not needs_thread and not reminder:
         if events:
             await _set_field(conn, task_id, "sent_event_id", events[-1]["id"])
         await _clear_pending(conn, task_id, pending_version)
@@ -268,6 +256,23 @@ async def _send(ctx, conn, task_id, reminder_counts=None):
 
         row["page_url"] = (base_url(ctx) + await person_path(conn, ctx.workspace, person, row['id'])
                            if person else url(ctx, row['id']))
+    if not row["slack_ts"] and not needs_thread and reminder and row["visibility"] == "team" and entry.slack_channel:
+        # Personal reminders must not open a new root thread in a shared team channel.
+        if not person or not person["slack_id"]:
+            raise ValueError("The task needs a person with Slack access.")
+        opened = await ctx.slack_client.conversations_open(users=person["slack_id"])
+        prefix = f"Task {task_id}: " if ctx.workspace.config.pages.enabled else f"Task {task_id} ({escape(row['title'])}): "
+        await ctx.slack_client.chat_postMessage(
+            channel=opened["channel"]["id"],
+            **notice(ctx, row, prefix + escape(reminder["text"])),
+            client_msg_id=message_id("reminded-dm", task_id, reminder["id"]),
+        )
+        if reminder_counts is not None:
+            reminder_counts[target] += 1
+        if events:
+            await _set_field(conn, task_id, "sent_event_id", events[-1]["id"])
+        await _clear_pending(conn, task_id, pending_version)
+        return
     row = await _thread(ctx, conn, row, entry, person)
     root_text = ("Task: " + title_link(ctx, row) + " · " + escape(entry.name) + " · "
                  + escape(await holder_name(ctx, conn, row["holder"])) + " · " + escape(state_label(row["state"])))

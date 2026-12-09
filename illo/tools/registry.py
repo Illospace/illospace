@@ -32,6 +32,7 @@ RUN_LIMITS = {
     "slack_post_channel": 5,
     "github_create_issue": 3,
     "github_comment_issue": 5,
+    "github_close_issue": 5,
 }
 
 

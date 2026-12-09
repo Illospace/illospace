@@ -503,6 +503,82 @@ def names_ticket(title, row):
     return False
 
 
+async def closed(ctx, conn, task_id, *, reason="completed", comment=""):
+    """Sync the mirrored task immediately when Illo closes a GitHub issue."""
+    await conn.execute("SELECT pg_advisory_xact_lock(12000001)")
+    row = await one(conn, "SELECT * FROM tasks WHERE id=%s FOR UPDATE", (task_id,))
+    if not row or row["state"] in {"done", "cancelled"}:
+        return
+    for link in row["links"]:
+        if link.get("kind") == "ticket":
+            await kv.delete(conn, "tasks:github-cache:" + link["url"])
+    if reason == "completed":
+        await tasks.returned_by_signal(
+            conn, task_id, "github",
+            comment or "The ticket is closed as completed.",
+            workspace=ctx.workspace, ctx=ctx,
+        )
+    else:
+        row = await tasks._state(
+            conn, ctx.workspace, row, "cancelled", "code", "cancelled",
+            comment or "The ticket is closed as not planned.",
+            {"source": "github", "state_reason": reason},
+        )
+        await tasks._parent(conn, ctx.workspace, row, ctx)
+
+
+async def complete_task(ctx, conn, task, message, *, event_key=None) -> bool:
+    """Close open private linked tickets when a wait check verified the work is complete."""
+    if not ctx.github_client:
+        return False
+    entry = next((e for e in ctx.workspace.lists if e.key == task["list_key"]), None)
+    if not entry or not isinstance(entry.done, list) or "ticket_closed" not in entry.done:
+        return False
+    children = await all_rows(
+        conn, "SELECT state FROM tasks WHERE parent_id=%s AND state<>'cancelled'", (task["id"],)
+    )
+    if children and not all(child["state"] == "done" for child in children):
+        return False
+    other_results = await tasks.proof(conn, ctx.workspace, task, ctx)
+    if any(not r["ok"] and r["name"] != "ticket_closed" for r in other_results):
+        return False
+    links = [link for link in task["links"] if link.get("kind") == "ticket"]
+    if not links:
+        return False
+    targets = []
+    for link in links:
+        ref = parse(link.get("url", ""))
+        if not ref or ref[0].lower() not in allowed(ctx):
+            return False
+        facts = await ctx.github_client.get_repository(ref[0])
+        if facts.get("private") is not True:
+            return False
+        item = await fresh(ctx, conn, link["url"], "ticket", ttl=0)
+        if not item:
+            return False
+        targets.append((link["url"], ref[0], ref[1], item))
+    marker = f"<!-- illo:wait:{event_key or task['id']} -->"
+    comment = f"Illo verified this work is complete and closed the ticket.\n\n{message}\n\n{marker}"
+    event = {"id": f"wait-{event_key or task['id']}"}
+    for url, repo, number, item in targets:
+        if item.get("state") == "closed" and item.get("state_reason") == "completed":
+            continue
+        try:
+            if not any(marker in c.get("body", "") for c in item.get("comments_data", [])):
+                await write(ctx, conn, task, event, f"close-comment-{number}", "comment_issue", repo, number, comment)
+            await write(ctx, conn, task, event, f"close-{number}", "close_issue", repo, number, state_reason="completed")
+        except Exception:
+            return False
+        await kv.delete(conn, "tasks:github-cache:" + url)
+    row = await tasks._state(
+        conn, ctx.workspace, task, "review", "code", "returned",
+        "Illo checked the live state and closed the linked ticket.",
+        {"source": "wait_check", "detail": message},
+    )
+    row = await tasks._settle(conn, ctx.workspace, row, ctx)
+    return row["state"] == "done"
+
+
 def register():
     if "github_issue" not in connectors.wake_types:
         connectors.register_wake("github_issue", IssueWake, wake, handover=validate_handover)
@@ -510,6 +586,7 @@ def register():
         connectors.register_links("ticket", signal)
         connectors.register_links("change", signal)
         connectors.register_lane(lane_signal)
+        connectors.register_complete(complete_task)
     if not checks.known("ticket_closed"):
         checks.register("ticket_closed", ticket_closed)
     if not checks.known("change_merged"):

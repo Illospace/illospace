@@ -20,6 +20,7 @@ def draft(kind="github_assign_issue", **args):
 @pytest.mark.parametrize("kind,extra,labels", [
     ("github_assign_issue", {"assignee": "ada"}, ["Assign", "Do not assign"]),
     ("github_comment_issue", {"body": "First <line>\nSecond\u200b line"}, ["Send", "Do not send"]),
+    ("github_close_issue", {"reason": "not_planned", "comment": "Duplicate <issue>"}, ["Close", "Do not close"]),
 ])
 def test_github_action_preview(kind, extra, labels):
     row = draft(kind, **extra)
@@ -35,6 +36,9 @@ def test_github_action_preview(kind, extra, labels):
     assert "\u202e" not in preview and "\u200b" not in preview
     if kind == "github_comment_issue":
         assert "> First &lt;line&gt;\n> Second\\u200b line" in preview
+    elif kind == "github_close_issue":
+        assert preview.startswith("Close <https://github.com/") and "as `not_planned`?" in preview
+        assert "> Duplicate &lt;issue&gt;" in preview
     else:
         assert preview.startswith("Assign <https://github.com/") and "to `ada`?" in preview
 

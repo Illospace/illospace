@@ -65,6 +65,7 @@ def test_task_writes_before_and_after_web(registry, name):
         "github_create_issue",
         "github_comment_issue",
         "github_assign_issue",
+        "github_close_issue",
         "slack_send_dm",
         "slack_post_channel",
         "email_draft",

@@ -295,6 +295,13 @@ class GitHubClient:
     async def reopen_issue(self, repo, number):
         return await self._request("PATCH", f"/repos/{repo}/issues/{number}", json={"state": "open"})
 
+    async def close_issue(self, repo: str, number: int, *, state_reason: str = "completed") -> dict:
+        return await self._request(
+            "PATCH",
+            f"/repos/{repo}/issues/{number}",
+            json={"state": "closed", "state_reason": state_reason},
+        )
+
     async def ensure_label(self, repo: str, name: str) -> None:
         path = f"/repos/{repo}/labels/{quote(name, safe='')}"
         try:

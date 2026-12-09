@@ -4,7 +4,18 @@ import re
 from html import escape
 from urllib.parse import urlsplit
 
-from illo.channels.slack.tasks import _visible
+
+def _visible(text):
+    """Remove hidden HTML comments in one pass. A comment can carry markers for machines."""
+    parts, at = [], 0
+    while (start := text.find("<!--", at)) != -1:
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        parts.append(text[at:start])
+        at = end + 3
+    parts.append(text[at:])
+    return "".join(parts).strip()
 
 
 def safe_url(value):
