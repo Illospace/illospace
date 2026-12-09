@@ -37,6 +37,7 @@ handover_checks = {}
 link_watchers = {}
 signal_handlers = {}
 lane_handlers = []
+complete_handlers = []
 
 
 def register_wake(name, model, function, *, handover=None):
@@ -68,6 +69,11 @@ def register_lane(function):
         lane_handlers.append(function)
 
 
+def register_complete(function):
+    if function not in complete_handlers:
+        complete_handlers.append(function)
+
+
 async def signal(name, ctx, conn, **values):
     if name in signal_handlers:
         await signal_handlers[name](ctx, conn, **values)
@@ -76,6 +82,13 @@ async def signal(name, ctx, conn, **values):
 async def lane(ctx, conn, row, task_id=None, token=None):
     for function in lane_handlers:
         await function(ctx, conn, row, task_id=task_id, token=token)
+
+
+async def complete(ctx, conn, task, message, *, event_key=None) -> bool:
+    for function in complete_handlers:
+        if await function(ctx, conn, task, message, event_key=event_key):
+            return True
+    return False
 
 
 async def changed(ctx, conn, kind, **values):

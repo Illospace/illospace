@@ -3,6 +3,7 @@
 import hashlib
 import re
 from dataclasses import replace
+from typing import Literal
 
 from pydantic import Field
 
@@ -56,6 +57,7 @@ class CreateArgs(RepoArgs):
     )
     labels: list[str] = Field(default_factory=list)
     force_new_reason: str | None = Field(default=None, min_length=5, max_length=1000)
+    append_to_number: int | None = Field(default=None, gt=0)
 
 
 class AssignArgs(NumberArgs):
@@ -64,6 +66,11 @@ class AssignArgs(NumberArgs):
 
 class CommentArgs(NumberArgs):
     body: str = Field(min_length=1, max_length=60000)
+
+
+class CloseArgs(NumberArgs):
+    reason: Literal["completed", "not_planned"] = "completed"
+    comment: str | None = Field(default=None, min_length=1, max_length=60000)
 
 
 def repository(app, repo: str) -> str:
@@ -113,7 +120,9 @@ async def write_preflight(ctx: ToolContext, args: dict) -> Decision:
             return Decision("draft", "An agent trigger label needs approval")
         return Decision("allow", "The repository is private")
     name = ("github_create_issue" if "title" in args
-            else "github_assign_issue" if "assignee" in args else "github_comment_issue")
+            else "github_assign_issue" if "assignee" in args
+            else "github_close_issue" if "reason" in args
+            else "github_comment_issue")
     tool = ctx.app.registry.tools[name]
     return check(ctx.run, replace(tool, risk="send_outside"), args)
 
@@ -187,12 +196,32 @@ async def create_issue(ctx: ToolContext, args: dict) -> dict:
         raise Refusal("Use a short phrase for the signature, with no colon, quote, or backslash")
     await ctx.conn.execute("SELECT pg_advisory_xact_lock(12000001)")
     await ledger.lock_repository(ctx.conn, repo.lower())
-    matches = await ctx.app.github_client.search_issues(
-        f'"{signature}" is:issue', repo=repo, state="all"
-    )
     signature_key = (
         "github:signature:"
         + hashlib.sha256(f"{repo.lower()}:{signature.lower()}".encode()).hexdigest()
+    )
+    if args.get("append_to_number"):
+        number = args["append_to_number"]
+        existing = await ctx.app.github_client.get_issue(repo, number)
+        if not existing or existing.get("state") != "open" or "pull_request" in existing:
+            raise Refusal("Can only append to an open issue.")
+        if ctx.run["tainted"]:
+            existing_labels = {
+                (v.get("name") if isinstance(v, dict) else v) for v in existing.get("labels", [])
+            }
+            if OUTSIDE_LABEL not in existing_labels or "<!-- illo:run:" not in (existing.get("body") or ""):
+                raise Refusal("Outside text can only append to an open outside-text issue filed by Illo.")
+        marker = f"<!-- illo:run:{ctx.run['id']} -->"
+        comment_body = (
+            f"{OUTSIDE_HEADER}\n\n{args['body'].strip()}\n\nSignature: {signature}\n\n{marker}"
+            if ctx.run["tainted"]
+            else f"{args['body'].strip()}\n\nSignature: {signature}\n\n{marker}"
+        )
+        await ctx.app.github_client.comment_issue(repo, number, comment_body)
+        await kv.set(ctx.conn, signature_key, number)
+        return {"created": False, "appended": True, "issue": existing}
+    matches = await ctx.app.github_client.search_issues(
+        f'"{signature}" is:issue', repo=repo, state="all"
     )
     recent = await kv.get(ctx.conn, signature_key)
     if recent and not any(m["number"] == recent for m in matches):
@@ -261,14 +290,42 @@ async def comment_issue(ctx: ToolContext, args: dict) -> dict:
     )
 
 
+async def close_issue(ctx: ToolContext, args: dict) -> dict:
+    repo = repository(ctx.app, args["repo"])
+    number = args["number"]
+    reason = args["reason"]
+    comment_text = (args.get("comment") or "").strip()
+    marker = f"<!-- illo:run:{ctx.run['id']} -->"
+    if comment_text:
+        await ctx.app.github_client.comment_issue(repo, number, f"{comment_text}\n\n{marker}")
+    issue = await ctx.app.github_client.close_issue(repo, number, state_reason=reason)
+    result = {
+        "closed": True,
+        "repo": repo,
+        "number": number,
+        "state_reason": reason,
+        "html_url": issue.get("html_url") or f"https://github.com/{repo}/issues/{number}",
+    }
+    from illo.connectors.github_tasks import closed
+    from illo.db import one
+
+    mapping = await one(ctx.conn, "SELECT task_id FROM task_tickets WHERE url=%s",
+                        (f"https://github.com/{repo}/issues/{number}",))
+    if mapping:
+        await closed(ctx.app, ctx.conn, mapping["task_id"], reason=reason, comment=comment_text)
+        result["task_id"] = mapping["task_id"]
+    return result
+
+
 DESCRIPTIONS = {
     "github_get_commit": "Read one commit by `repo` and `ref` (a branch, a tag, or a SHA): its SHA, message, date, and check runs. Use it to see if a commit is released: a release job that passed on the production branch shows that the commit is live.",
     "github_search_issues": "Search issues and pull requests in the configured repositories. Pick one with `repo` (owner/name from the run facts); a `repo:`, `org:`, or `user:` qualifier in `query` is refused. Returns one line per item with its number, state, title, labels, assignees, and link.",
     "github_get_issue": "Read one issue by `repo` (owner/name from the run facts) and `number`: its body, labels, assignees, and the last 5 comments.",
     "github_get_pull": "Read one pull request by `repo` and `number`: its body, merge state, head commit, checks, reviews, and the last 5 comments. Use it to say whether a pull request is ready.",
-    "github_create_issue": "File one issue in a configured repository. `signature` is a short phrase with no colon, quote, or backslash that stays the same for every report of one problem: when an open issue already has it, nothing is filed and the result lists the matches (use `force_new_reason` only for a different problem). A private repository files at once; a public repository or a label that starts agent work needs a draft. For outside text, code chooses automatic assignment to the default owner or an owner card. Report `assignment`, `assigned_to`, and `task_id` when present. You never choose an assignee for outside text.",
+    "github_create_issue": "File one issue in a configured repository, or set `append_to_number` to append related alert details onto an existing open outside-text incident issue instead of filing a duplicate. `signature` is a short phrase with no colon, quote, or backslash that stays the same for every report of one problem: when an open issue already has it, nothing is filed and the result lists the matches (use `force_new_reason` only for a different problem). A private repository files at once; a public repository or a label that starts agent work needs a draft. For outside text, code chooses automatic assignment to the default owner or an owner card. Report `assignment`, `assigned_to`, and `task_id` when present. You never choose an assignee for outside text.",
     "github_assign_issue": "Assign an issue to a team member (`assignee`: a person key or GitHub login). A private repository assigns at once; a public repository or a run that read personal data creates a draft card.",
     "github_comment_issue": "Post a comment on an issue or pull request; `body` is the full comment. A private repository posts at once; a public repository or a run that read personal data creates a draft card.",
+    "github_close_issue": "Close an issue (`reason`: `completed` or `not_planned`, optional `comment` explaining why) and settle its mirrored task. A private repository closes at once; a public repository or a run that read personal data creates a draft card.",
 }
 
 
@@ -281,6 +338,7 @@ def register(registry) -> None:
         ("github_create_issue", create_issue, CreateArgs, "write_internal"),
         ("github_assign_issue", assign_issue, AssignArgs, "write_internal"),
         ("github_comment_issue", comment_issue, CommentArgs, "write_internal"),
+        ("github_close_issue", close_issue, CloseArgs, "write_internal"),
     ]:
         registry.add(
             Tool(

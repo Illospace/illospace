@@ -8,7 +8,7 @@ from tests.github.test_tools import CREATE, call
 
 
 @pytest.mark.parametrize(
-    "name", ["github_create_issue", "github_comment_issue", "github_assign_issue"]
+    "name", ["github_create_issue", "github_comment_issue", "github_assign_issue", "github_close_issue"]
 )
 async def test_rule_03_github_after_personal_read(
     app, rpc, rpc_token, github_client, slack_client, name
@@ -40,6 +40,8 @@ async def test_rule_03_github_after_personal_read(
             **(
                 {"body": "Example private data"}
                 if name == "github_comment_issue"
+                else {"reason": "completed", "comment": "Example private data"}
+                if name == "github_close_issue"
                 else {"assignee": "ada"}
             ),
         }

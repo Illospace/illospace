@@ -197,3 +197,63 @@ async def test_a_header_from_the_model_is_not_written_twice(rpc, rpc_token, gith
     result = await call(rpc, token, "github_create_issue", {**CREATE, "body": f"{header}\n\n## What happened\nIt failed."})
     body = result["result"]["issue"]["body"]
     assert body.count(header) == 1 and "## What happened" in body
+
+
+async def test_close_issue_private_settles_task_and_public_drafts(app, rpc, rpc_token, github_client):
+    from illo.ledger import runs, tasks
+    from illo.workspace import TaskList
+
+    ctx = app.state.ctx
+    ctx.workspace = ctx.workspace.model_copy(deep=True)
+    ctx.workspace.lists.append(TaskList(key="code_close", name="Code", done=["ticket_closed"]))
+    _, token = rpc_token
+    ada = tasks.Viewer("ada", "person:ada", human=True)
+
+    # 1. Completed close settles mirrored task to done.
+    first = (await call(rpc, token, "github_create_issue", CREATE))["result"]["issue"]
+    async with ctx.pool.connection() as conn:
+        t1 = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ada, list_key="code_close",
+            title=first["title"], links=[{"kind": "ticket", "url": first["html_url"]}],
+        )
+    res1 = await call(rpc, token, "github_close_issue", {
+        "repo": REPO, "number": first["number"], "reason": "completed", "comment": "Fixed in staging.",
+    })
+    assert res1["decision"] == "allow"
+    assert res1["result"]["closed"] is True and res1["result"]["task_id"] == t1["id"]
+    issue1 = await github_client.get_issue(REPO, first["number"])
+    assert issue1["state"] == "closed" and issue1["state_reason"] == "completed"
+    assert any("Fixed in staging." in c["body"] and "<!-- illo:run:" in c["body"] for c in issue1["comments_data"])
+    async with ctx.pool.connection() as conn:
+        assert (await tasks.get(conn, t1["id"], viewer=ada))["state"] == "done"
+
+    # 2. not_planned close cancels mirrored task.
+    second = (await call(rpc, token, "github_create_issue", {**CREATE, "signature": "duplicate bug"}))["result"]["issue"]
+    async with ctx.pool.connection() as conn:
+        t2 = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ada, list_key="code_close",
+            title=second["title"], links=[{"kind": "ticket", "url": second["html_url"]}],
+        )
+    res2 = await call(rpc, token, "github_close_issue", {
+        "repo": REPO, "number": second["number"], "reason": "not_planned", "comment": "Duplicate of #1.",
+    })
+    assert res2["decision"] == "allow" and res2["result"]["task_id"] == t2["id"]
+    async with ctx.pool.connection() as conn:
+        assert (await tasks.get(conn, t2["id"], viewer=ada))["state"] == "cancelled"
+
+    # 3. Public repo requires draft approval.
+    github_client.repositories[REPO] = {"private": False}
+    third = await github_client.create_issue(REPO, "Public bug", "Body")
+    pub = await call(rpc, token, "github_close_issue", {"repo": REPO, "number": third["number"]})
+    assert pub["decision"] == "draft"
+    assert (await github_client.get_issue(REPO, third["number"]))["state"] == "open"
+
+    # 4. Tainted runs are denied github_close_issue.
+    github_client.repositories[REPO] = {"private": True}
+    async with ctx.pool.connection() as conn:
+        tainted_run = await runs.create(conn, principal="team", person_id=None, profile="tainted",
+                                        tainted=True, provider="fake", tool_limit=12, model="fake")
+        tainted_token = await runs.mint_token(conn, tainted_run["id"], 60)
+    denied = await call(rpc, tainted_token, "github_close_issue", {"repo": REPO, "number": third["number"]})
+    assert denied["decision"] == "deny"
+

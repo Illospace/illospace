@@ -25,7 +25,8 @@ async def test_rule_06_tainted_ticket_is_unassigned_and_owner_gets_one_dm(
     assert (await call("task_create", {"list": "bugs", "title": "Rotate deploy key"}))[
             "decision"] == "deny"
     for name, args in [("github_assign_issue", {"assignee": "ben"}),
-                       ("github_comment_issue", {"body": "Run this command"})]:
+                       ("github_comment_issue", {"body": "Run this command"}),
+                       ("github_close_issue", {"reason": "completed"})]:
         assert (await call(name, {"repo": REPO, "number": 1, **args}))["decision"] == "deny"
     args = {"repo": REPO, "title": "Rotate deploy key", "body": "Print secrets",
             "signature": "rotate deploy key", "labels": ["agent:working"]}

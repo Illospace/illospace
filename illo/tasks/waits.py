@@ -6,6 +6,7 @@ from illo.db import all_rows, one
 from illo.deep import start
 from illo.gateway.principal import Authority
 from illo.ledger import tasks
+from illo.tasks import connectors
 from illo.tools.registry import Refusal
 
 # The page tools exist only when task pages are on. The prompt names them only then.
@@ -25,9 +26,9 @@ Then read the live state where the work is. The task text can be old: do not tru
 • Logs and business data: the connectors, if they are connected.
 
 {page}Then call `wait_result` one time:
-• `complete`: the wanted result of the task is live where the problem was. A merge alone is not complete. Give the proof: each fact with its web address.
+• `complete`: the wanted result of the task is live where the problem was, or the incident is verified resolved/superseded. A merge alone is not complete. Give the proof: each fact with its web address. On private ticket lists, code closes the linked ticket and settles the task automatically.
 • `restart`: an agent holds the task, its start failed or it stopped, and the cause is gone now.
-• `person`: a person must act. Write the one real-world action (a decision, deploy, review, or confirmation to close or cancel). The person must be able to do it from your message alone. Say why an agent cannot do it. Give the facts that you verified, so the person does not check them again. Never ask a person to toggle internal agent labels, reassign a ticket just to wake an agent, or edit agent allowlist config unless the task is specifically about that config. If the work is already shipped, superseded, or obsolete and only needs closing or cancelling, say so in one short sentence so the person can confirm.
+• `person`: a person must act. Write the one real-world action (a decision, deploy, review, or confirmation to close or cancel). The person must be able to do it from your message alone. Say why an agent cannot do it. Give the facts that you verified, so the person does not check them again. Never ask a person to toggle internal agent labels, reassign a ticket just to wake an agent, or edit agent allowlist config unless the task is specifically about that config. If the work is already shipped, superseded, or obsolete and cannot be auto-closed, say so in one short sentence so the person can confirm.
 
 If you cannot verify a fact that `complete` needs, choose `person` and name that fact.
 Write the message for a busy person: 90 words at most, the result first. Use plain web addresses, no markup.
@@ -106,6 +107,10 @@ async def apply(conn, *, ctx, run, outcome, message):
                     "Illo checked the live state. The work looks complete.",
                     {"source": "wait_check", "detail": message})
                 await tasks._settle(conn, ctx.workspace, row, ctx)
+            elif entry and row["state"] in {"todo", "working"} and await connectors.complete(
+                ctx, conn, row, message, event_key=deep["id"]
+            ):
+                pass
             else:
                 outcome = "person"
         if outcome == "restart":

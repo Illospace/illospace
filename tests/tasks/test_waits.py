@@ -351,3 +351,54 @@ def test_wait_job_forbids_agent_plumbing_chores():
     assert "reassign a ticket just to wake an agent" in waits.JOB
     assert "edit agent allowlist config" in waits.JOB
 
+
+async def test_complete_on_ticket_closed_list_closes_private_issue_and_settles_without_reminder(
+    ctx, fake_brain, github_client, slack_client
+):
+    ctx.workspace.lists.append(TaskList(key="code_auto", name="Code", slack_channel="team", done=["ticket_closed"]))
+    issue = await github_client.create_issue("acme-example/engine", "Staging outage", "Alert body")
+    async with ctx.pool.connection() as conn:
+        row = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ADA, list_key="code_auto",
+            title="Staging outage", holder=None, use_default=False,
+            links=[{"kind": "ticket", "url": issue["html_url"]}],
+        )
+        await conn.execute("UPDATE tasks SET waits_for='person:ada' WHERE id=%s", (row["id"],))
+        row["waits_for"] = "person:ada"
+        await tasks._event(conn, row, "code", "state", "The ticket waits for an owner.")
+    await age(ctx, row["id"], 40)
+    await release.tick(ctx)
+    deep = await result(ctx, fake_brain, "complete", PROOF)
+    assert deep["context"]["wait"]["applied"] == "complete"
+    current, events = await record(ctx, row["id"])
+    assert current["state"] == "done"
+    assert current["waits_for"] is None
+    assert not any(e["kind"] == "reminded" for e in events)
+    closed_issue = await github_client.get_issue("acme-example/engine", issue["number"])
+    assert closed_issue["state"] == "closed" and closed_issue["state_reason"] == "completed"
+    assert any(PROOF in c["body"] and "<!-- illo:wait:" in c["body"] for c in closed_issue["comments_data"])
+    await surface.tick(ctx)
+    assert not any(c["method"] == "chat_postMessage" for c in slack_client.calls)
+
+
+async def test_complete_on_public_ticket_falls_back_to_person(ctx, fake_brain, github_client):
+    ctx.workspace.lists.append(TaskList(key="code_pub", name="Code", done=["ticket_closed"]))
+    github_client.repositories["acme-example/engine"] = {"private": False}
+    issue = await github_client.create_issue("acme-example/engine", "Public issue", "Body")
+    async with ctx.pool.connection() as conn:
+        row = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ADA, list_key="code_pub",
+            title="Public issue", holder=None, use_default=False,
+            links=[{"kind": "ticket", "url": issue["html_url"]}],
+        )
+        await conn.execute("UPDATE tasks SET waits_for='person:ada' WHERE id=%s", (row["id"],))
+        row["waits_for"] = "person:ada"
+        await tasks._event(conn, row, "code", "state", "The ticket waits for an owner.")
+    await age(ctx, row["id"], 40)
+    await release.tick(ctx)
+    deep = await result(ctx, fake_brain, "complete", PROOF)
+    assert deep["context"]["wait"]["applied"] == "person"
+    assert (await github_client.get_issue("acme-example/engine", issue["number"]))["state"] == "open"
+    assert [e["text"] for e in (await record(ctx, row["id"]))[1] if e["kind"] == "reminded"] == [PROOF]
+
+

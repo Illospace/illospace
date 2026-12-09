@@ -26,6 +26,7 @@ from illo.tools._format import data_text
 
 log = logging.getLogger(__name__)
 RETRY_DELAY_S = 1
+COORDINATOR_BATCH_MAX = 20
 JOIN_NOTICE = "I am here. Mention me to give me a task or to ask a question."
 MEMBERS_CONTEXT = (
     "This channel is private to its members. A task that you make here goes to the team list. "
@@ -36,12 +37,12 @@ CLIP_ERROR = (
 )
 
 
-async def receive_with_retry(intake, envelope):
+async def receive_with_retry(intake, envelope, *, coalesce: bool = True):
     """Retry when the gateway releases the event for another attempt."""
     for attempt in range(4):
         if attempt:
             await asyncio.sleep(RETRY_DELAY_S)
-        result = await intake.receive(envelope)
+        result = await (intake.receive(envelope) if coalesce else intake.receive(envelope, coalesce=False))
         if not result or not result.get("retryable"):
             break
     return result
@@ -56,11 +57,15 @@ class SlackIntake:
         bot_identity: str | None = None,
         clip_timeout: float = 15,
         clip_poll: float = 1,
+        coordinator_batch_seconds: float = 0.0,
     ):
         self.ctx, self.bot_id = ctx, bot_id
         self.bot_identity = bot_identity
         self.team_id: str | None = None
         self.clip_timeout, self.clip_poll = clip_timeout, clip_poll
+        self.coordinator_batch_seconds = coordinator_batch_seconds
+        self._coordinator_batches: dict[tuple[str, str, bool], dict] = {}
+        self._coordinator_locks: dict[str, asyncio.Lock] = {}
         self.voice_transport = None
         self.adapter = SlackAdapter(ctx, self.prepare_context)
         ctx.gateway.register("slack", self.adapter)
@@ -91,7 +96,7 @@ class SlackIntake:
                 return datetime.now(UTC) < datetime.fromisoformat(expires)
             return bool(await kv.get(conn, f"slack:thread:{channel}:{thread}"))
 
-    async def receive(self, envelope: dict) -> dict | None:
+    async def receive(self, envelope: dict, *, coalesce: bool = True) -> dict | None:
         if envelope.get("type") == "view_submission":
             from illo.channels.slack.modals import prepare
 
@@ -213,13 +218,79 @@ class SlackIntake:
         if dm and text != raw.get("text", ""):
             # Claims use only what the person typed, before block or thread context.
             event.payload["slack_typed_text"] = raw.get("text", "")
+        is_coordinator_alert = (
+            not dm
+            and not private
+            and configured.mode == "coordinator"
+            and event.payload["from_automation"]
+            and not thread
+        )
+        if is_coordinator_alert and coalesce and self.coordinator_batch_seconds > 0:
+            return await self._dispatch_coordinator_burst(event, configured, text)
+        if is_coordinator_alert:
+            lock = self._coordinator_locks.setdefault(channel, asyncio.Lock())
+            async with lock:
+                result = await self.ctx.gateway.receive(event)
+        else:
+            result = await self.ctx.gateway.receive(event)
         # Only verified team channels enter the shared index.
-        result = await self.ctx.gateway.receive(event)
         if not dm and not private:
             await self.index(
                 event.model_copy(update={"text": text}), configured.name
             )
         return result
+
+    async def _dispatch_coordinator_burst(
+        self, event: InboundEvent, configured, raw_text: str
+    ) -> dict | None:
+        """Coalesce top-level automation alerts from the same source into one serialized triage run."""
+        channel = event.payload["channel_id"]
+        # Key includes bot_id and outside_workspace so untrusted sources never merge into trusted batches.
+        key = (channel, str(event.payload.get("bot_id") or ""), bool(event.payload.get("outside_workspace")))
+        await self.index(event.model_copy(update={"text": raw_text}), configured.name)
+        batch = self._coordinator_batches.get(key)
+        if batch is not None and len(batch["items"]) < COORDINATOR_BATCH_MAX:
+            batch["items"].append((event, raw_text))
+            await batch["done"]
+            return {"decision": "coalesced", "batch_size": batch["size"], "leader": batch["leader"]}
+        done = asyncio.get_running_loop().create_future()
+        batch = {"items": [(event, raw_text)], "done": done, "size": 1, "leader": event.external_id}
+        self._coordinator_batches[key] = batch
+        try:
+            await asyncio.sleep(self.coordinator_batch_seconds)
+            if self._coordinator_batches.get(key) is batch:
+                del self._coordinator_batches[key]
+            items_in_batch = batch["items"]
+            batch["size"] = len(items_in_batch)
+            if len(items_in_batch) == 1:
+                dispatch_event = items_in_batch[0][0]
+            else:
+                parts = [
+                    f"--- Alert {idx} (ts={item_event.payload.get('message_ts')}) ---\n{item_text}"
+                    for idx, (item_event, item_text) in enumerate(items_in_batch, 1)
+                ]
+                combined = (
+                    f"Coalesced burst of {len(items_in_batch)} alerts in #{configured.name}. "
+                    "Treat alerts from the same outage, deploy, or root cause as one incident.\n\n"
+                    + "\n\n".join(parts)
+                )
+                first_event = items_in_batch[0][0]
+                payload = dict(first_event.payload)
+                payload["coalesced_count"] = len(items_in_batch)
+                payload["coalesced_ts"] = [e.payload.get("message_ts") for e, _ in items_in_batch]
+                dispatch_event = first_event.model_copy(update={"text": combined, "payload": payload})
+            lock = self._coordinator_locks.setdefault(channel, asyncio.Lock())
+            async with lock:
+                result = await self.ctx.gateway.receive(dispatch_event)
+            if not done.done():
+                done.set_result(result)
+            return result
+        except BaseException as exc:
+            if self._coordinator_batches.get(key) is batch:
+                del self._coordinator_batches[key]
+            if not done.done():
+                done.set_exception(exc)
+            raise
 
     async def join_notice(self, channel):
         if self.ctx.workspace.config.slack.channel(channel).mode == "off":

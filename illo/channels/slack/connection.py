@@ -34,6 +34,8 @@ MISSES_BEFORE_RESET = 3
 LAST_GREETED_KEY = "slack:last-greeted"
 # The start of the oldest catch-up that has not finished. A restart starts it again.
 PENDING_KEY = "slack:catch-up-pending"
+# Coalesce bursts of top-level automation alerts in coordinator channels before triaging.
+COORDINATOR_BATCH_S = 15.0
 
 
 class SlackConnection:
@@ -206,7 +208,8 @@ class SlackConnection:
                             await kv.set(conn, "slack:team", auth["team_id"])
                         if self.intake is None:
                             self.intake = SlackIntake(
-                                ctx, auth["user_id"], bot_identity=auth.get("bot_id")
+                                ctx, auth["user_id"], bot_identity=auth.get("bot_id"),
+                                coordinator_batch_seconds=COORDINATOR_BATCH_S,
                             )
                         self.intake.team_id = auth["team_id"]
                         self.socket = SocketModeClient(

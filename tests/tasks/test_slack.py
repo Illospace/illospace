@@ -269,3 +269,53 @@ async def test_task_root_uses_plain_state_words(app, slack_client):
     assert [surface.state_label(s) for s in ("todo", "working", "review", "done", "cancelled")] == [
         "to do", "in work", "in review", "done", "cancelled"]
     assert row["state"] == "todo"
+
+
+async def test_auto_completed_task_does_not_open_channel_root(app, slack_client, github_client):
+    ctx = app.state.ctx
+    ctx.workspace = ctx.workspace.model_copy(deep=True)
+    ctx.workspace.lists.append(TaskList(key="code_ch", name="Code", slack_channel="team", done=["ticket_closed"]))
+    issue = await github_client.create_issue("acme-example/engine", "Auto closed bug", "Body")
+    await github_client.close_issue("acme-example/engine", issue["number"], state_reason="completed")
+    async with ctx.pool.connection() as conn:
+        row = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ADA, list_key="code_ch",
+            title="Auto closed bug", holder="agent:build",
+            links=[{"kind": "ticket", "url": issue["html_url"]}],
+        )
+        await tasks.returned_by_signal(
+            conn, row["id"], "github", "The ticket is closed as completed.",
+            workspace=ctx.workspace, ctx=ctx,
+        )
+    await surface.tick(ctx)
+    async with ctx.pool.connection() as conn:
+        updated = await tasks.get(conn, row["id"], viewer=ADA)
+    assert updated["state"] == "done"
+    assert updated["slack_ts"] is None
+    assert not any(c["method"] == "chat_postMessage" for c in slack_client.calls)
+
+
+async def test_personal_reminder_on_channel_list_uses_dm_without_opening_channel_root(app, slack_client, monkeypatch):
+    ctx = app.state.ctx
+    ctx.workspace = ctx.workspace.model_copy(deep=True)
+    ctx.workspace.lists.append(TaskList(key="code_ch", name="Code", slack_channel="team"))
+    monkeypatch.setattr(surface, "in_window", lambda *_: True)
+    async with ctx.pool.connection() as conn:
+        row = await tasks.create(
+            conn, workspace=ctx.workspace, viewer=ADA, list_key="code_ch",
+            title="Stale alert", holder=None, use_default=False,
+        )
+        await conn.execute("UPDATE tasks SET waits_for='person:ada' WHERE id=%s", (row["id"],))
+        await tasks._event(conn, row, "code", "reminded", "Please confirm closing this.",
+                           {"to": "person:ada", "source": "wait_check"})
+    await surface.tick(ctx)
+    async with ctx.pool.connection() as conn:
+        updated = await tasks.get(conn, row["id"], viewer=ADA)
+    assert updated["slack_ts"] is None
+    posts = [c for c in slack_client.calls if c["method"] == "chat_postMessage"]
+    assert len(posts) == 1
+    assert posts[0]["channel"].startswith("D")
+    assert "Please confirm closing this." in posts[0]["text"]
+    assert "Stale alert" in posts[0]["text"]
+    assert not any(c.get("channel") == "C_ACME_TEAM" for c in posts)
+

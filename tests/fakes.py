@@ -190,6 +190,15 @@ class FakeGitHubClient:
                 item["state"] = "open"
         return {}
 
+    async def close_issue(self, repo: str, number: int, *, state_reason: str = "completed"):
+        self.calls.append({"method": "close_issue", "repo": repo, "number": number, "state_reason": state_reason})
+        for item in self._items(repo, self.issues):
+            if item["number"] == number:
+                item["state"] = "closed"
+                item["state_reason"] = state_reason
+                return dict(item)
+        return {"number": number, "state": "closed", "state_reason": state_reason}
+
     async def add_labels(self, repo, number, labels):
         self.calls.append(
             {"method": "add_labels", "repo": repo, "number": number, "labels": labels}
