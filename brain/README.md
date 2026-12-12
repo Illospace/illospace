@@ -45,6 +45,8 @@ The loop offers only the tools from the authenticated MCP `tools/list` response.
 It sends tool results back through the wire format and streams the answer.
 It refuses a tool name outside that run's catalog.
 The limit `max_tool_calls` counts tool calls, not model requests. Each call of a batch counts.
+On runs with at least 8 allowed tool calls, the loop adds one wind-down instruction once remaining
+calls drop to `min(8, max_tool_calls // 4)`, and one final notice if a batch lands on zero left.
 After a call over the limit, one last request has no tools and asks for the answer.
 MCP tool errors remain tool results, so the model can explain them.
 Provider errors end the run. The service does not retry an MCP write.
