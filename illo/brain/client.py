@@ -81,6 +81,38 @@ def _safe_id(value) -> str | None:
     return None
 
 
+_RESERVED_USAGE = frozenset({
+    "auth_kind",
+    "credential_person",
+    "failure_category",
+    "fallback_provider",
+    "http_status",
+    "provider_status",
+    "web_search_calls",
+})
+
+
+def _safe_usage(value, *, root: bool = True) -> dict[str, Any]:
+    """Keep only numeric token counts and nested count objects from provider usage."""
+    if not isinstance(value, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not _SAFE_ID.fullmatch(key):
+            continue
+        if root and key in _RESERVED_USAGE:
+            continue
+        if root and key == "limited" and item is True:
+            clean[key] = True
+        elif isinstance(item, dict):
+            nested = _safe_usage(item, root=False)
+            if nested:
+                clean[key] = nested
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            clean[key] = item
+    return clean
+
+
 class BrainEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: Literal["started", "text", "tool_call", "web_search", "payer", "response", "final", "error"]
@@ -94,6 +126,11 @@ class BrainEvent(BaseModel):
     provider_status: str | None = None
     resets_at: int | None = None
     fallback_failed: bool = False
+
+    @field_validator("usage", mode="before")
+    @classmethod
+    def clean_usage(cls, value):
+        return _safe_usage(value)
 
     @field_validator("http_status", "provider_status", mode="before")
     @classmethod

@@ -213,6 +213,8 @@ class RunManager:
                         provider_info = getattr(ctx, "providers", {}).get(payer.provider)
                         if provider_info and provider_info.get("wire") == "responses":
                             usage = {k: v for k, v in usage.items() if k != "credential_person"} | usage_payer.usage()
+                        if status != "completed" and usage_payer.provider != payer.provider:
+                            usage["fallback_provider"] = usage_payer.provider
                         async with ctx.pool.connection() as review_conn:
                             await review_conn.execute(
                                 "UPDATE runs SET provider=%s,payer=%s,payer_person_id=%s WHERE id=%s",
@@ -439,6 +441,8 @@ class RunManager:
         finally:
             if status != "completed":
                 usage["failure_category"] = detail or failure
+                if payer is not None and usage_payer is not None and usage_payer.provider != payer.provider:
+                    usage["fallback_provider"] = usage_payer.provider
             if provider and provider["wire"] == "responses":
                 usage = {k: v for k, v in usage.items() if k != "credential_person"} | usage_payer.usage()
             async with ctx.pool.connection() as conn:

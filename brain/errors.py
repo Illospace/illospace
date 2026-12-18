@@ -23,6 +23,7 @@ def identifier(value) -> str:
 
 def provider_error(error, status: int | None = None, *, category: ErrorCategory | None = None) -> RunError:
     error = error if isinstance(error, dict) else {}
+    status = status if type(status) is int and 100 <= status <= 599 else None
     code, kind = identifier(error.get("code")), identifier(error.get("type"))
     provider_status = identifier(error.get("status"))
     if code == "unknown" and provider_status != "unknown":
@@ -32,7 +33,7 @@ def provider_error(error, status: int | None = None, *, category: ErrorCategory 
         category = {401: "auth", 403: "auth", 429: "provider_quota", 500: "transient",
                     503: "transient"}.get(status, "runtime")
         if provider_status == "RESOURCE_EXHAUSTED" or code in (
-                "rate_limit_exceeded", "insufficient_quota"):
+                "rate_limit_exceeded", "insufficient_quota", "RESOURCE_EXHAUSTED"):
             category = "provider_quota"
         elif status is None and (code in ("server_error", "service_unavailable")
                                  or provider_status in ("INTERNAL", "UNAVAILABLE")):

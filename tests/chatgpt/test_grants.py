@@ -207,6 +207,9 @@ async def test_run_records_the_sign_in_kind(chatgpt_app, replay, events, status,
         row = await one(conn, "SELECT * FROM runs")
     assert row["status"] == status and row["usage"]["auth_kind"] == expected
     assert row["usage"].get("credential_person") == ("ada" if expected == "chatgpt" else None)
+    assert row["usage"].get("fallback_provider") == (
+        "openai" if expected == "api_key" and status != "completed" else None
+    )
     # Per S5, runs.payer and runs.payer_person_id keep the first payer; legacy usage records the
     # final payer (including on timeout) so S5 marks fallback rows unsplit.
     assert (row["provider"], row["payer"]) == ("chatgpt", "chatgpt")

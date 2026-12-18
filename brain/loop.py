@@ -9,6 +9,7 @@ from asyncio import sleep
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -183,6 +184,14 @@ async def send(wire, request: RunRequest, http: httpx.AsyncClient, *, tools_disa
             return
 
 
+def _subscription_limit_text(details: dict) -> str:
+    text = "Your ChatGPT limit is reached."
+    reset = details.get("resets_at")
+    if type(reset) is int and 0 < reset < 253402300800:
+        text += f" It resets {datetime.fromtimestamp(reset, UTC):%Y-%m-%d %H:%M UTC}."
+    return text
+
+
 async def conversation(
     wire_type, request: RunRequest, provider: Provider, session, tools: list[Tool],
     http: httpx.AsyncClient, fallback: Provider | None = None,
@@ -210,11 +219,25 @@ async def conversation(
                             continue
                         elif (item := take(part, usage, turn_usage)) is not None:
                             yield item
+                subscription_limit = None
                 break
             except Exception as error:
                 if subscription_limit is not None:
-                    raise RunError("provider_quota", str(subscription_limit) + " The API fallback failed.",
-                                   **subscription_limit.details, fallback_failed=True) from None
+                    details = {**subscription_limit.details, "fallback_failed": True}
+                    details.pop("http_status", None)
+                    details.pop("provider_status", None)
+                    if isinstance(error, RunError):
+                        if "http_status" in error.details:
+                            details["http_status"] = error.details["http_status"]
+                        if "provider_status" in error.details:
+                            details["provider_status"] = error.details["provider_status"]
+                        elif error.details.get("code") not in (None, "unknown"):
+                            details["provider_status"] = error.details["code"]
+                    raise RunError(
+                        "provider_quota",
+                        _subscription_limit_text(subscription_limit.details) + " The API fallback failed.",
+                        **details,
+                    ) from None
                 if isinstance(error, RunError) and error.category == "transient":
                     raise
                 if (
@@ -227,7 +250,9 @@ async def conversation(
                     raise
                 # Resume the current turn with its tool results. Never replay an MCP write.
                 wire.new_payer(fallback)
-                fallback_notice = str(error) + " I used the API key for this request.\n\n"
+                fallback_notice = (
+                    _subscription_limit_text(error.details) + " I used the API key for this request.\n\n"
+                )
                 subscription_limit = error
                 # A failure of the fallback request still reports the limit.
                 request = request.model_copy(update={

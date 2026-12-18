@@ -157,6 +157,9 @@ class Responses:
         """Return an error, or remove a rejected optional part so the loop can resend."""
         if request.provider_auth.kind == "chatgpt" and (limit := subscription_limit(error, status)):
             return limit
+        classified = provider_error(error, status)
+        if classified.category in ("auth", "provider_quota"):
+            return classified
         if (status == 400 and "effort" in self.retries and "reasoning" in payload
                 and effort_rejected(error)):
             self.retries.discard("effort")
@@ -174,7 +177,7 @@ class Responses:
             else:
                 self.items[0]["content"] += WEB_UNAVAILABLE
             return None
-        return provider_error(error, status)
+        return classified
 
     def drop_images(self, notice) -> bool:
         """Change the first user turn to text only. The payload holds the same list."""

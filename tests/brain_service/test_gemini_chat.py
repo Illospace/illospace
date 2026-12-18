@@ -327,9 +327,123 @@ async def test_transient_fallback_failure_keeps_subscription_limit(run_request, 
                 pass
     assert error.value.category == "provider_quota"
     assert error.value.details["fallback_failed"] is True
+    assert error.value.details["http_status"] == 503
+    assert "provider_status" not in error.value.details
     assert sleeps == [2]
     assert calls == 3
 
+
+async def test_fallback_failure_keeps_fallback_error_details(run_request, monkeypatch):
+    from brain.models import ChatGPTAuth
+
+    run_request.provider = "chatgpt"
+    run_request.provider_auth = ChatGPTAuth(access_token="fake-access", account_id="acct")
+    run_request.fallback_provider = "openai"
+    primary, fallback = BUILT_IN["chatgpt"], openai()
+    calls = 0
+
+    def respond(_):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, json={"error": {"type": "usage_limit_reached", "resets_at": 1893456000}})
+        return httpx.Response(429, json={"error": {"code": "insufficient_quota", "type": "insufficient_quota"}})
+
+    with pytest.raises(RunError) as error:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            async for _ in loop.conversation(
+                Responses, run_request, primary, FakeMCPSession(), [TOOL], http, fallback,
+            ):
+                pass
+    assert error.value.category == "provider_quota"
+    assert error.value.details["code"] == "usage_limit_reached"
+    assert error.value.details["fallback_failed"] is True
+    assert error.value.details["http_status"] == 429
+    assert error.value.details["provider_status"] == "insufficient_quota"
+
+
+async def test_fallback_success_clears_subscription_limit_before_later_turns(run_request):
+    from brain.models import ChatGPTAuth
+
+    run_request.provider = "chatgpt"
+    run_request.provider_auth = ChatGPTAuth(access_token="fake-access", account_id="acct")
+    run_request.fallback_provider = "openai"
+    primary, fallback = BUILT_IN["chatgpt"], openai()
+    calls = 0
+
+    def respond(_):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, json={"error": {"type": "usage_limit_reached"}})
+        if calls == 2:
+            return tool_turn("responses", 1)
+        return cut_turn("responses")
+
+    with pytest.raises(RunError) as error:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            async for _ in loop.conversation(
+                Responses, run_request, primary, FakeMCPSession(tools=[TOOL.name]), [TOOL], http, fallback,
+            ):
+                pass
+    assert error.value.category == "limit"
+    assert not error.value.details.get("fallback_failed")
+
+
+async def test_fallback_notice_never_includes_provider_type(run_request):
+    from brain.models import ChatGPTAuth
+
+    run_request.provider = "chatgpt"
+    run_request.provider_auth = ChatGPTAuth(access_token="fake-access", account_id="acct")
+    run_request.fallback_provider = "openai"
+    primary, fallback = BUILT_IN["chatgpt"], openai()
+    calls = 0
+
+    def respond(_):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429, json={"error": {"status": "usage_limit_reached", "type": "PRIVATE-TYPE"}},
+            )
+        return httpx.Response(200, text="data: " + json.dumps({"type": "response.completed", "response": {
+            "id": "resp_1", "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Ready."}]}],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        }}) + "\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        events = [
+            item async for item in loop.conversation(
+                Responses, run_request, primary, FakeMCPSession(), [TOOL], http, fallback,
+            )
+        ]
+    assert events[-1]["type"] == "final"
+    assert events[-1]["text"] == "Your ChatGPT limit is reached. I used the API key for this request.\n\nReady."
+    assert "PRIVATE" not in events[-1]["text"]
+
+
+async def test_responses_quota_does_not_retry_without_web_search(run_request):
+    run_request.web_search = True
+    calls = 0
+
+    def respond(_):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            429,
+            json={"error": {"code": "rate_limit_exceeded", "message": "web_search quota exceeded"}},
+        )
+
+    with pytest.raises(RunError) as error:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            async for _ in loop.conversation(
+                Responses, run_request, openai(), FakeMCPSession(), [TOOL], http,
+            ):
+                pass
+    assert calls == 1
+    assert error.value.category == "provider_quota"
+    assert error.value.details["http_status"] == 429
 
 
 # End to end: the app run manager calls the brain service. The brain runs its loop with a
@@ -409,8 +523,11 @@ def assert_quota(result, row, provider, http_status, provider_status):
 @pytest.mark.parametrize(("status", "body", "provider_status"), [
     (429, {"code": 429, "status": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
     (400, {"code": 400, "status": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
+    (400, {"code": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
     # A provider can send the error in a 200 response body, with no HTTP status.
     (200, {"code": "rate_limit_exceeded"}, "rate_limit_exceeded"),
+    # An echoed key in status is redacted before it reaches the run record.
+    (429, {"status": "fake-gemini-key"}, None),
 ])
 async def test_chat_provider_quota_reaches_the_reply_and_run_record(
     app, replay, monkeypatch, status, body, provider_status,
@@ -423,21 +540,22 @@ async def test_chat_provider_quota_reaches_the_reply_and_run_record(
     assert_quota(result, row, "gemini", None if status == 200 else status, provider_status)
 
 
-@pytest.mark.parametrize(("body", "provider_status"), [
-    ({"code": "rate_limit_exceeded", "type": "requests"}, "rate_limit_exceeded"),
-    ({"code": "insufficient_quota", "type": "insufficient_quota"}, "insufficient_quota"),
-    ({"status": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
-    ({}, None),
+@pytest.mark.parametrize(("status", "body", "provider_status"), [
+    (429, {"code": "rate_limit_exceeded", "type": "requests"}, "rate_limit_exceeded"),
+    (429, {"code": "insufficient_quota", "type": "insufficient_quota"}, "insufficient_quota"),
+    (429, {"status": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
+    (400, {"code": "RESOURCE_EXHAUSTED"}, "RESOURCE_EXHAUSTED"),
+    (429, {}, None),
 ])
 async def test_responses_provider_quota_reaches_the_reply_and_run_record(
-    app, replay, monkeypatch, body, provider_status,
+    app, replay, monkeypatch, status, body, provider_status,
 ):
     def respond(_):
         error = {**body, "message": "PRIVATE quota text for fake-openai-key"} if body else {}
-        return httpx.Response(429, json={"error": error} if body else {})
+        return httpx.Response(status, json={"error": error} if body else {})
 
     result, row = await app_run(app, replay, monkeypatch, "openai", respond)
-    assert_quota(result, row, "openai", 429, provider_status)
+    assert_quota(result, row, "openai", status, provider_status)
 
 
 def tool_turn(wire, n):

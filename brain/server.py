@@ -140,7 +140,7 @@ def create_app(*, concurrency: int | None = None, runner=run_worker, table=None,
                                     " reason=%s",
                                     identifier(safe.get("category")),
                                     safe.get("http_status")
-                                    if isinstance(safe.get("http_status"), int)
+                                    if type(safe.get("http_status")) is int
                                     else None,
                                     identifier(safe.get("code")),
                                     identifier(safe.get("provider_status")),

@@ -196,6 +196,32 @@ def test_failure_reason_and_details_keep_only_safe_provider_facts(fields, reason
     assert "PRIVATE" not in item.failure_reason() + str(item.failure_details())
 
 
+def test_brain_event_usage_strips_untrusted_and_reserved_fields():
+    from illo.brain.client import BrainEvent
+
+    item = BrainEvent(
+        type="error",
+        category="provider_quota",
+        usage={
+            "input_tokens": 12,
+            "input_tokens_details": {"cached_tokens": 3, "note": "PRIVATE"},
+            "provider_status": "PRIVATE-UNRELATED",
+            "failure_category": "limit",
+            "http_status": 200,
+            "fallback_provider": "spoof",
+            "auth_kind": "chatgpt",
+            "limited": True,
+            "bad_bool": True,
+        },
+    )
+    assert item.usage == {
+        "input_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 3},
+        "limited": True,
+    }
+    assert BrainEvent(type="error", usage=None).usage == {}
+
+
 def test_s1_default_wire_accepts_a_brain_without_smoke():
     from pydantic import create_model
 
