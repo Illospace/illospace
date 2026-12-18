@@ -185,7 +185,8 @@ async def test_image_echo_never_reaches_mcp(run_request, gemini, split):
     (403, {}, "config"),
     (500, {}, "transient"),
     (503, {}, "transient"),
-    (400, {"code": "rate_limit_exceeded"}, "runtime"),
+    (400, {"code": "rate_limit_exceeded"}, "provider_quota"),
+    (400, {"code": "insufficient_quota"}, "provider_quota"),
 ])
 async def test_chat_errors_use_structured_status(run_request, gemini, monkeypatch, status, body, category):
     sleeps = []

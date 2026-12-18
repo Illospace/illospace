@@ -175,6 +175,14 @@ def test_error_categories_match_in_both_copies():
          {"http_status": 429, "provider_status": "RESOURCE_EXHAUSTED"}),
         ({"category": "provider_quota", "http_status": 429}, "provider_quota unknown (HTTP 429)",
          {"http_status": 429}),
+        # A failed ChatGPT fallback without a fallback provider code does not copy usage_limit_reached.
+        ({"category": "provider_quota", "code": "usage_limit_reached", "http_status": 503,
+          "fallback_failed": True},
+         "provider_quota usage_limit_reached (HTTP 503)", {"http_status": 503}),
+        ({"category": "provider_quota", "code": "usage_limit_reached", "http_status": 429,
+          "provider_status": "insufficient_quota", "fallback_failed": True},
+         "provider_quota usage_limit_reached insufficient_quota (HTTP 429)",
+         {"http_status": 429, "provider_status": "insufficient_quota"}),
         # Unsafe values never reach the run record.
         ({"category": "provider_quota", "code": "sk-fake key PRIVATE",
           "provider_status": "Bearer fake-api-key PRIVATE", "http_status": 99},

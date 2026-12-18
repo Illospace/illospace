@@ -148,7 +148,10 @@ class BrainEvent(BaseModel):
         details: dict[str, Any] = {}
         if (status := self._http_status()) is not None:
             details["http_status"] = status
-        if (provider_status := _safe_id(self.provider_status) or _safe_id(self.code)) is not None:
+        provider_status = _safe_id(self.provider_status)
+        if provider_status is None and not self.fallback_failed:
+            provider_status = _safe_id(self.code)
+        if provider_status is not None:
             details["provider_status"] = provider_status
         return details
 

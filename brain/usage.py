@@ -11,9 +11,10 @@ class Usage(dict):
 def add_usage(total: dict, usage: dict) -> None:
     for key, value in usage.items():
         if isinstance(value, dict):
-            nested = {}
-            add_usage(nested, value)
-            if nested:
-                add_usage(total.setdefault(key, {}), nested)
+            existing = total.get(key)
+            target = existing if isinstance(existing, dict) else {}
+            add_usage(target, value)
+            if target:
+                total[key] = target
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             total[key] = total.get(key, 0) + value

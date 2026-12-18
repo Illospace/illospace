@@ -169,6 +169,7 @@ PAYER = BrainEvent(type="payer", provider="openai", auth_kind="api_key")
                     type="error",
                     category="provider_quota",
                     code="usage_limit_reached",
+                    http_status=503,
                     fallback_failed=True,
                     usage={"input_tokens": 7},
                 ),
@@ -210,6 +211,9 @@ async def test_run_records_the_sign_in_kind(chatgpt_app, replay, events, status,
     assert row["usage"].get("fallback_provider") == (
         "openai" if expected == "api_key" and status != "completed" else None
     )
+    if any(e.fallback_failed for e in events):
+        assert row["usage"].get("http_status") == 503
+        assert "provider_status" not in row["usage"]
     # Per S5, runs.payer and runs.payer_person_id keep the first payer; legacy usage records the
     # final payer (including on timeout) so S5 marks fallback rows unsplit.
     assert (row["provider"], row["payer"]) == ("chatgpt", "chatgpt")
