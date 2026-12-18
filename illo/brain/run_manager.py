@@ -184,7 +184,9 @@ class RunManager:
                                         retry = True
                                         break
                                 if item.type == "error":
-                                    usage = {**usage, **item.usage}
+                                    usage = {**usage, **item.usage, **item.failure_details()}
+                                    usage["failure_category"] = (
+                                        item.category if item.category in FAILURE_TEXTS else "provider")
                                     status = "timeout" if item.category == "timeout" else "failed"
                                     error = item.failure_reason()
                                     return ReviewResult(False, reason="Auto-review failed; approval needed")
@@ -211,6 +213,8 @@ class RunManager:
                         provider_info = getattr(ctx, "providers", {}).get(payer.provider)
                         if provider_info and provider_info.get("wire") == "responses":
                             usage = {k: v for k, v in usage.items() if k != "credential_person"} | usage_payer.usage()
+                        if status != "completed" and usage_payer.provider != payer.provider:
+                            usage["fallback_provider"] = usage_payer.provider
                         async with ctx.pool.connection() as review_conn:
                             await review_conn.execute(
                                 "UPDATE runs SET provider=%s,payer=%s,payer_person_id=%s WHERE id=%s",
@@ -375,7 +379,7 @@ class RunManager:
                                 failure = item.category if item.category in FAILURE_TEXTS else "provider"
                                 error = "The board model run failed." if event.channel == "board" else item.failure_reason()
                                 # Keep the token counts of a failed run.
-                                usage = {**usage, **item.usage}
+                                usage = {**usage, **item.usage, **item.failure_details()}
                                 if auth.kind == "chatgpt" and item.code == "usage_limit_reached":
                                     from datetime import UTC, datetime
 
@@ -437,6 +441,8 @@ class RunManager:
         finally:
             if status != "completed":
                 usage["failure_category"] = detail or failure
+                if payer is not None and usage_payer is not None and usage_payer.provider != payer.provider:
+                    usage["fallback_provider"] = usage_payer.provider
             if provider and provider["wire"] == "responses":
                 usage = {k: v for k, v in usage.items() if k != "credential_person"} | usage_payer.usage()
             async with ctx.pool.connection() as conn:

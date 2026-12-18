@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 
 class ProviderAuth(BaseModel):
@@ -71,19 +71,98 @@ class RunRequest(BaseModel):
         return data
 
 
+_SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _safe_id(value) -> str | None:
+    """A provider identifier that is safe to store, or None. "unknown" counts as no value."""
+    if isinstance(value, str) and _SAFE_ID.fullmatch(value) and value != "unknown":
+        return value
+    return None
+
+
+_RESERVED_USAGE = frozenset({
+    "auth_kind",
+    "credential_person",
+    "failure_category",
+    "fallback_provider",
+    "http_status",
+    "provider_status",
+    "web_search_calls",
+})
+
+
+def _safe_usage(value, *, root: bool = True) -> dict[str, Any]:
+    """Keep only numeric token counts and nested count objects from provider usage."""
+    if not isinstance(value, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not _SAFE_ID.fullmatch(key):
+            continue
+        if root and key in _RESERVED_USAGE:
+            continue
+        if root and key == "limited" and item is True:
+            clean[key] = True
+        elif isinstance(item, dict):
+            nested = _safe_usage(item, root=False)
+            if nested:
+                clean[key] = nested
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            clean[key] = item
+    return clean
+
+
 class BrainEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: Literal["started", "text", "tool_call", "web_search", "payer", "response", "final", "error"]
     text: str = ""
     usage: dict[str, Any] = Field(default_factory=dict)
-    category: Literal["auth", "timeout", "runtime", "limit", "config", "internal", "transient"] = "runtime"
+    category: Literal[
+        "auth", "timeout", "runtime", "provider_quota", "limit", "config", "internal", "transient"
+    ] = "runtime"
     code: str = "unknown"
+    http_status: int | None = None
+    provider_status: str | None = None
     resets_at: int | None = None
     fallback_failed: bool = False
 
+    @field_validator("usage", mode="before")
+    @classmethod
+    def clean_usage(cls, value):
+        return _safe_usage(value)
+
+    @field_validator("http_status", "provider_status", mode="before")
+    @classmethod
+    def drop_bad_detail(cls, value, info):
+        # A bad optional detail must not stop the stream. The checks below drop it.
+        wanted = int if info.field_name == "http_status" else str
+        return value if type(value) is wanted else None
+
+    def _http_status(self) -> int | None:
+        status = self.http_status
+        return status if type(status) is int and 100 <= status <= 599 else None
+
+    def failure_details(self) -> dict[str, Any]:
+        """The safe provider facts of a failed run, for the run record. Never a message or a key."""
+        details: dict[str, Any] = {}
+        if (status := self._http_status()) is not None:
+            details["http_status"] = status
+        provider_status = _safe_id(self.provider_status)
+        if provider_status is None and not self.fallback_failed:
+            provider_status = _safe_id(self.code)
+        if provider_status is not None:
+            details["provider_status"] = provider_status
+        return details
+
     def failure_reason(self) -> str:
-        code = self.code if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.code) else "unknown"
-        return f"The brain run failed: {self.category} {code}"
+        code = self.code if _SAFE_ID.fullmatch(self.code) else "unknown"
+        reason = f"The brain run failed: {self.category} {code}"
+        if (provider_status := _safe_id(self.provider_status)) is not None and provider_status != code:
+            reason += f" {provider_status}"
+        if (status := self._http_status()) is not None:
+            reason += f" (HTTP {status})"
+        return reason
 
 
 def provider_table(description: dict) -> dict[str, dict]:

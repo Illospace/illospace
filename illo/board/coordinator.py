@@ -661,7 +661,7 @@ async def apply(ctx, event, text=None, *, error=None):
                 (episode["id"],),
             )
         elif error:
-            outcome, code = "failed", error if error in {"provider", "timeout"} else "error"
+            outcome, code = "failed", error if error in {"provider", "provider_quota", "timeout"} else "error"
         else:
             outcome, code = "invalid", "no_action"
         if outcome in {"failed", "invalid"}:

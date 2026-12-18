@@ -17,6 +17,14 @@ from brain.loop import response_log, retry_transient, self_looping
 from brain.models import BrainEvent, RunRequest, event
 from brain.providers import Provider
 from brain.tools import SDK_PREFIX, SDK_SERVER, SMOKE_TOOL, SmokeSession, check_sdk_tool
+from brain.usage import add_usage
+
+
+def _numeric_usage(raw) -> dict:
+    total: dict = {}
+    if isinstance(raw, dict):
+        add_usage(total, raw)
+    return total
 
 
 def smoke_server(session: SmokeSession):
@@ -116,14 +124,16 @@ async def translate(client: ClaudeSDKClient, transcript=None, *,
                 yield event("text", text=data["delta"]["text"])
         elif name == "AssistantMessage":
             if message.error:
-                category = {"authentication_failed": "auth", "server_error": "transient"}.get(
-                    message.error, "runtime")
-                raise RunError(category, "The model provider rejected the request")
+                known = {"authentication_failed": "auth", "server_error": "transient",
+                         "rate_limit": "provider_quota", "billing_error": "provider_quota"}
+                category = known.get(message.error, "runtime")
+                details = {"code": message.error} if message.error in known else {}
+                raise RunError(category, "The model provider rejected the request", **details)
             if smoke is not None:
                 if message.message_id is not None:
                     calls = (block.id for block in message.content if type(block).__name__ == "ToolUseBlock")
                     smoke.observe_response(calls, message.message_id)
-                yield response_log(message.stop_reason, asdict(message), message.usage)
+                yield response_log(message.stop_reason, asdict(message), _numeric_usage(message.usage))
             for block in message.content:
                 if type(block).__name__ == "ToolUseBlock" and block.id not in seen:
                     check_sdk_tool(block.name)
@@ -142,8 +152,14 @@ async def translate(client: ClaudeSDKClient, transcript=None, *,
                 category = "limit" if "max_turns" in message.subtype else "runtime"
                 if message.api_error_status in (401, 403):
                     category = "auth"
+                elif message.api_error_status == 429:
+                    category = "provider_quota"
+                details = {}
+                if type(message.api_error_status) is int and 100 <= message.api_error_status <= 599:
+                    details["http_status"] = message.api_error_status
                 yield event(
-                    "error", category=category, message="The model run failed", usage=message.usage
+                    "error", category=category, message="The model run failed",
+                    usage=_numeric_usage(message.usage), **details,
                 )
             else:
                 diagnostics = {}
@@ -153,7 +169,7 @@ async def translate(client: ClaudeSDKClient, transcript=None, *,
                 yield event(
                     "final",
                     text=message.result or "\n".join(text_parts),
-                    usage=message.usage or {},
+                    usage=_numeric_usage(message.usage),
                     turns=message.num_turns,
                     **diagnostics,
                 )

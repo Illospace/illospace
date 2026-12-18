@@ -49,10 +49,13 @@ async def test_auth_error_does_not_echo_provider_text():
     [
         ("error_max_turns", None, "limit"),
         ("success", 401, "auth"),
+        ("success", 429, "provider_quota"),
         ("error_during_execution", None, "runtime"),
     ],
 )
 async def test_sdk_result_error_categories(subtype, status, category):
+    from illo.brain.client import BrainEvent
+
     message = ResultMessage(
         subtype=subtype,
         duration_ms=1,
@@ -64,8 +67,43 @@ async def test_sdk_result_error_categories(subtype, status, category):
         result="private provider detail",
     )
     events = [item async for item in translate(ScriptedClient([message]))]
-    assert events[-1]["category"] == category
+    parsed = [BrainEvent.model_validate(item) for item in events]
+    assert parsed[-1].category == category
+    assert parsed[-1].http_status == status
+    assert parsed[-1].usage == {}
     assert "private provider detail" not in events[-1]["message"]
+
+
+async def test_sdk_error_usage_strips_non_numeric_and_reserved_fields():
+    from illo.brain.client import BrainEvent
+
+    message = ResultMessage(
+        subtype="success",
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=True,
+        num_turns=1,
+        session_id="test",
+        api_error_status=429,
+        usage={"input_tokens": 5, "provider_status": "PRIVATE-UNRELATED", "note": "secret"},
+    )
+    events = [item async for item in translate(ScriptedClient([message]))]
+    assert events[-1]["usage"] == {"input_tokens": 5}
+    parsed = BrainEvent.model_validate(events[-1])
+    assert parsed.usage == {"input_tokens": 5}
+    assert parsed.failure_details() == {"http_status": 429}
+
+
+@pytest.mark.parametrize("error", ["rate_limit", "billing_error"])
+async def test_sdk_quota_error_is_provider_quota(error):
+    client = ScriptedClient(
+        [AssistantMessage(content=[TextBlock(text="private provider detail")], model="fake", error=error)]
+    )
+    with pytest.raises(RunError) as failure:
+        _ = [item async for item in translate(client)]
+    assert failure.value.category == "provider_quota"
+    assert failure.value.details["code"] == error
+    assert "private provider detail" not in str(failure.value)
 
 
 @pytest.mark.parametrize("after", [None, "text", "tool"])

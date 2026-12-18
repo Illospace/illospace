@@ -306,7 +306,8 @@ async def test_comms_review_releases_parent_row_lock_prevents_toctou_and_records
 
     class ErrorBrain:
         async def run(self, request):
-            yield BrainEvent(type="error", category="runtime", text="boom")
+            yield BrainEvent(type="error", category="provider_quota", code="RESOURCE_EXHAUSTED",
+                             http_status=429, message="PRIVATE fake-api-key", text="boom")
 
     ctx.brain_client = ErrorBrain()
     try:
@@ -320,7 +321,11 @@ async def test_comms_review_releases_parent_row_lock_prevents_toctou_and_records
     async with ctx.pool.connection() as conn:
         review_row = await one(
             conn,
-            "SELECT status, error FROM runs WHERE profile='comms_review' ORDER BY id DESC LIMIT 1",
+            "SELECT status, error, usage FROM runs WHERE profile='comms_review' ORDER BY id DESC LIMIT 1",
         )
     assert review_row["status"] == "failed"
-    assert review_row["error"]
+    assert review_row["error"] == "The brain run failed: provider_quota RESOURCE_EXHAUSTED (HTTP 429)"
+    assert review_row["usage"]["failure_category"] == "provider_quota"
+    assert review_row["usage"]["http_status"] == 429
+    assert review_row["usage"]["provider_status"] == "RESOURCE_EXHAUSTED"
+    assert "PRIVATE" not in str(review_row)

@@ -74,8 +74,10 @@
   "refreshes": 0,
   "run": {
    "status": "failed",
-   "error": "The brain run failed: config invalid_token",
+   "error": "The brain run failed: config invalid_token (HTTP 401)",
    "usage": {
+    "http_status": 401,
+    "provider_status": "invalid_token",
     "failure_category": "config"
    }
   }
@@ -265,6 +267,8 @@
     "usage": {},
     "category": "runtime",
     "code": "unknown",
+    "http_status": null,
+    "provider_status": null,
     "resets_at": null,
     "fallback_failed": false,
     "run_id": 1
@@ -275,6 +279,8 @@
     "usage": {},
     "category": "runtime",
     "code": "unknown",
+    "http_status": null,
+    "provider_status": null,
     "resets_at": null,
     "fallback_failed": false,
     "catalog": [
@@ -289,6 +295,8 @@
     "usage": {},
     "category": "runtime",
     "code": "unknown",
+    "http_status": null,
+    "provider_status": null,
     "resets_at": null,
     "fallback_failed": false,
     "message": "The provider returned a credential",
@@ -1474,8 +1482,10 @@
   "refreshes": 0,
   "run": {
    "status": "failed",
-   "error": "The brain run failed: transient server_error",
+   "error": "The brain run failed: transient server_error (HTTP 500)",
    "usage": {
+    "http_status": 500,
+    "provider_status": "server_error",
     "failure_category": "transient"
    }
   }
@@ -1492,7 +1502,7 @@
     },
     {
      "type": "error",
-     "category": "limit",
+     "category": "provider_quota",
      "message": "Provider error: HTTP 429 rate_limit_exceeded requests",
      "code": "rate_limit_exceeded",
      "provider_type": "requests",
@@ -1555,9 +1565,11 @@
   "refreshes": 0,
   "run": {
    "status": "failed",
-   "error": "The brain run failed: limit rate_limit_exceeded",
+   "error": "The brain run failed: provider_quota rate_limit_exceeded (HTTP 429)",
    "usage": {
-    "failure_category": "limit"
+    "http_status": 429,
+    "provider_status": "rate_limit_exceeded",
+    "failure_category": "provider_quota"
    }
   }
  },
@@ -1577,7 +1589,7 @@
     },
     {
      "type": "error",
-     "category": "limit",
+     "category": "provider_quota",
      "message": "Provider error: HTTP 429 usage_limit_reached usage_limit_reached",
      "code": "usage_limit_reached",
      "provider_type": "usage_limit_reached",
@@ -1715,9 +1727,11 @@
   "refreshes": 0,
   "run": {
    "status": "failed",
-   "error": "The brain run failed: limit usage_limit_reached",
+   "error": "The brain run failed: provider_quota usage_limit_reached (HTTP 429)",
    "usage": {
-    "failure_category": "limit"
+    "http_status": 429,
+    "provider_status": "usage_limit_reached",
+    "failure_category": "provider_quota"
    }
   }
  },
@@ -1876,6 +1890,7 @@
    "status": "failed",
    "error": "The brain run failed: runtime usage_limit_reached",
    "usage": {
+    "provider_status": "usage_limit_reached",
     "failure_category": "provider"
    }
   }

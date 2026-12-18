@@ -31,7 +31,7 @@ def subscription_limit(error, status=None) -> RunError | None:
     if type(reset) is int and 0 < reset < 253402300800:
         details["resets_at"] = reset
         message += f" It resets {datetime.fromtimestamp(reset, UTC):%Y-%m-%d %H:%M UTC}."
-    return RunError("limit", message, **details)
+    return RunError("provider_quota", message, **details)
 
 
 def function_tools(tools: list[Tool]) -> list[dict]:
@@ -157,6 +157,9 @@ class Responses:
         """Return an error, or remove a rejected optional part so the loop can resend."""
         if request.provider_auth.kind == "chatgpt" and (limit := subscription_limit(error, status)):
             return limit
+        classified = provider_error(error, status)
+        if classified.category in ("auth", "provider_quota"):
+            return classified
         if (status == 400 and "effort" in self.retries and "reasoning" in payload
                 and effort_rejected(error)):
             self.retries.discard("effort")
@@ -174,7 +177,7 @@ class Responses:
             else:
                 self.items[0]["content"] += WEB_UNAVAILABLE
             return None
-        return provider_error(error, status)
+        return classified
 
     def drop_images(self, notice) -> bool:
         """Change the first user turn to text only. The payload holds the same list."""

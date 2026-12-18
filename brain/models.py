@@ -9,7 +9,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr
 
 type BrainEvent = dict[str, Any]
-type ErrorCategory = Literal["auth", "timeout", "runtime", "limit", "config", "internal", "transient"]
+type ErrorCategory = Literal[
+    "auth", "timeout", "runtime", "provider_quota", "limit", "config", "internal", "transient"]
 
 
 class ApiKeyAuth(BaseModel):

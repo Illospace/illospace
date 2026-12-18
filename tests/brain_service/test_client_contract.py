@@ -123,6 +123,7 @@ async def test_real_gateway_mcp_catalog(app, rpc_token, monkeypatch):
         ("auth", "invalid_api_key", "auth invalid_api_key"),
         ("timeout", "unknown", "timeout unknown"),
         ("runtime", "PRIVATE PROMPT", "runtime unknown"),
+        ("provider_quota", "RESOURCE_EXHAUSTED", "provider_quota RESOURCE_EXHAUSTED"),
     ],
 )
 async def test_run_manager_keeps_safe_failure(app, replay, category, code, expected):
@@ -142,6 +143,91 @@ async def test_run_manager_keeps_safe_failure(app, replay, category, code, expec
     assert row["status"] == ("timeout" if category == "timeout" else "failed")
     assert row["token_hash"] is None
     assert "PRIVATE" not in row["error"]
+
+
+def test_error_categories_match_in_both_copies():
+    from typing import get_args
+
+    from brain.models import ErrorCategory
+    from illo.brain.client import BrainEvent
+
+    service = get_args(ErrorCategory.__value__)
+    client = get_args(BrainEvent.model_fields["category"].annotation)
+    assert service == client
+    assert "provider_quota" in client and "limit" in client
+
+
+@pytest.mark.parametrize(
+    "fields,reason,details",
+    [
+        # Without provider facts, the reason keeps its old form.
+        ({"category": "limit"}, "limit unknown", {}),
+        ({"category": "runtime", "code": "server_error"}, "runtime server_error",
+         {"provider_status": "server_error"}),
+        # Gemini: the brain copies the status into the code. It is shown once.
+        ({"category": "provider_quota", "code": "RESOURCE_EXHAUSTED",
+          "provider_status": "RESOURCE_EXHAUSTED", "http_status": 429},
+         "provider_quota RESOURCE_EXHAUSTED (HTTP 429)",
+         {"http_status": 429, "provider_status": "RESOURCE_EXHAUSTED"}),
+        ({"category": "provider_quota", "code": "quota_exceeded",
+          "provider_status": "RESOURCE_EXHAUSTED", "http_status": 429},
+         "provider_quota quota_exceeded RESOURCE_EXHAUSTED (HTTP 429)",
+         {"http_status": 429, "provider_status": "RESOURCE_EXHAUSTED"}),
+        ({"category": "provider_quota", "http_status": 429}, "provider_quota unknown (HTTP 429)",
+         {"http_status": 429}),
+        # A failed ChatGPT fallback without a fallback provider code does not copy usage_limit_reached.
+        ({"category": "provider_quota", "code": "usage_limit_reached", "http_status": 503,
+          "fallback_failed": True},
+         "provider_quota usage_limit_reached (HTTP 503)", {"http_status": 503}),
+        ({"category": "provider_quota", "code": "usage_limit_reached", "http_status": 429,
+          "provider_status": "insufficient_quota", "fallback_failed": True},
+         "provider_quota usage_limit_reached insufficient_quota (HTTP 429)",
+         {"http_status": 429, "provider_status": "insufficient_quota"}),
+        # Unsafe values never reach the run record.
+        ({"category": "provider_quota", "code": "sk-fake key PRIVATE",
+          "provider_status": "Bearer fake-api-key PRIVATE", "http_status": 99},
+         "provider_quota unknown", {}),
+        ({"category": "provider_quota", "provider_status": "unknown", "http_status": 600},
+         "provider_quota unknown", {}),
+        ({"category": "provider_quota", "provider_status": {"secret": "PRIVATE"},
+          "http_status": "PRIVATE"}, "provider_quota unknown", {}),
+        ({"category": "provider_quota", "provider_status": "x" * 65, "http_status": True},
+         "provider_quota unknown", {}),
+    ],
+)
+def test_failure_reason_and_details_keep_only_safe_provider_facts(fields, reason, details):
+    from illo.brain.client import BrainEvent
+
+    item = BrainEvent(type="error", message="PRIVATE fake-api-key", **fields)
+    assert item.failure_reason() == "The brain run failed: " + reason
+    assert item.failure_details() == details
+    assert "PRIVATE" not in item.failure_reason() + str(item.failure_details())
+
+
+def test_brain_event_usage_strips_untrusted_and_reserved_fields():
+    from illo.brain.client import BrainEvent
+
+    item = BrainEvent(
+        type="error",
+        category="provider_quota",
+        usage={
+            "input_tokens": 12,
+            "input_tokens_details": {"cached_tokens": 3, "note": "PRIVATE"},
+            "provider_status": "PRIVATE-UNRELATED",
+            "failure_category": "limit",
+            "http_status": 200,
+            "fallback_provider": "spoof",
+            "auth_kind": "chatgpt",
+            "limited": True,
+            "bad_bool": True,
+        },
+    )
+    assert item.usage == {
+        "input_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 3},
+        "limited": True,
+    }
+    assert BrainEvent(type="error", usage=None).usage == {}
 
 
 def test_s1_default_wire_accepts_a_brain_without_smoke():

@@ -320,13 +320,22 @@ The first `started` event confirms admission. A later `started` event gives the 
 The Responses, Chat Completions, and fake wires use the MCP names without the Claude `mcp__illo__` prefix.
 A run ends with one `final` or `error` event.
 A `payer` event (`provider`, `auth_kind: api_key`) says that the loop changed to the fallback provider. It comes before the retry.
-An error has `message` and `category`: `auth`, `timeout`, `runtime`, `limit`, `config`, `transient`, or `internal`.
+An error has `message` and `category`: `auth`, `timeout`, `runtime`, `provider_quota`, `limit`, `config`, `transient`, or `internal`.
+`provider_quota` means that the provider refused the request because of a quota, a rate limit, or a spend cap.
+These signals give it: HTTP 429, `RESOURCE_EXHAUSTED`, `rate_limit_exceeded`, `insufficient_quota`, and the ChatGPT `usage_limit_reached`.
+`limit` means a limit of the run itself: the tool limit or the output limit.
+The app gives a different reply for each category. A quota error never gives the step-limit reply.
 `config` means that the table cannot serve the request: an unknown provider, a missing capability, an effort that the provider does not accept, or a fallback that cannot serve the same request. No worker starts.
 A transient error gets one retry after two seconds if the request produced no text and no tool call.
-Provider failures also carry `code`, `provider_type`, and the HTTP status when available.
+Provider failures also carry `code`, `provider_type`, `provider_status`, and `http_status` when available.
+`provider_status` is the string status of the provider error, for example `RESOURCE_EXHAUSTED`.
+Gemini sends an integer `code` and a string `status`. The brain then copies the status into `code`.
 Only short identifiers enter those fields. Invalid or absent identifiers become `unknown`.
 The event and service log omit provider message text, prompts, tool results, and keys.
 The main app stores `The brain run failed: <category> <code>` in `runs.error`.
+It adds the provider status when it differs from the code, and `(HTTP <status>)` when the status is known.
+The main app also copies `http_status` and `provider_status` into `runs.usage`, next to `failure_category`.
+The provider name is in `runs.provider`. No field holds the provider message or a key.
 A final event has `text` and `usage`. Usage fields come from the runtime. The payer is not a usage field.
 The OpenAI-compatible loop adds numeric usage fields across its turns.
 A failed request before the stream starts uses HTTP 401, 422, or 503.

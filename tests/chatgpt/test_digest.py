@@ -27,7 +27,8 @@ async def test_failed_personal_credential_gives_only_fallback(chatgpt_app, slack
                     type="error", category="auth", code="invalid_token", http_status=401
                 )
             else:
-                yield BrainEvent(type="error", category="limit", code="usage_limit_reached")
+                yield BrainEvent(
+                    type="error", category="provider_quota", code="usage_limit_reached")
 
     ctx.brain_client = FailedBrain()
     await send_due(ctx, NOW)

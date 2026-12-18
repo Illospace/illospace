@@ -133,7 +133,8 @@ async def test_limit_reply_is_clear_and_run_token_revoked(chatgpt_app, replay):
     class LimitBrain:
         async def run(self, request):
             yield BrainEvent(
-                type="error", category="limit", code="usage_limit_reached", resets_at=reset
+                type="error", category="provider_quota", code="usage_limit_reached",
+                resets_at=reset,
             )
 
     ctx.brain_client = LimitBrain()
@@ -142,7 +143,9 @@ async def test_limit_reply_is_clear_and_run_token_revoked(chatgpt_app, replay):
     async with ctx.pool.connection() as conn:
         row = await one(conn, "SELECT * FROM runs")
         assert row["status"] == "failed" and row["token_hash"] is None
-        assert row["error"] == "The brain run failed: limit usage_limit_reached"
+        assert row["error"] == "The brain run failed: provider_quota usage_limit_reached"
+        assert row["usage"]["provider_status"] == "usage_limit_reached"
+        assert row["usage"]["failure_category"] == "provider_quota"
         # A failed run also shows which sign-in it used.
         assert row["usage"]["auth_kind"] == "chatgpt"
         assert row["usage"]["credential_person"] == "ada"
@@ -164,8 +167,9 @@ PAYER = BrainEvent(type="payer", provider="openai", auth_kind="api_key")
                 PAYER,
                 BrainEvent(
                     type="error",
-                    category="limit",
+                    category="provider_quota",
                     code="usage_limit_reached",
+                    http_status=503,
                     fallback_failed=True,
                     usage={"input_tokens": 7},
                 ),
@@ -204,6 +208,12 @@ async def test_run_records_the_sign_in_kind(chatgpt_app, replay, events, status,
         row = await one(conn, "SELECT * FROM runs")
     assert row["status"] == status and row["usage"]["auth_kind"] == expected
     assert row["usage"].get("credential_person") == ("ada" if expected == "chatgpt" else None)
+    assert row["usage"].get("fallback_provider") == (
+        "openai" if expected == "api_key" and status != "completed" else None
+    )
+    if any(e.fallback_failed for e in events):
+        assert row["usage"].get("http_status") == 503
+        assert "provider_status" not in row["usage"]
     # Per S5, runs.payer and runs.payer_person_id keep the first payer; legacy usage records the
     # final payer (including on timeout) so S5 marks fallback rows unsplit.
     assert (row["provider"], row["payer"]) == ("chatgpt", "chatgpt")
