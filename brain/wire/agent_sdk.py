@@ -116,7 +116,8 @@ async def translate(client: ClaudeSDKClient, transcript=None, *,
                 yield event("text", text=data["delta"]["text"])
         elif name == "AssistantMessage":
             if message.error:
-                category = {"authentication_failed": "auth", "server_error": "transient"}.get(
+                category = {"authentication_failed": "auth", "server_error": "transient",
+                            "rate_limit": "provider_quota", "billing_error": "provider_quota"}.get(
                     message.error, "runtime")
                 raise RunError(category, "The model provider rejected the request")
             if smoke is not None:
@@ -142,8 +143,14 @@ async def translate(client: ClaudeSDKClient, transcript=None, *,
                 category = "limit" if "max_turns" in message.subtype else "runtime"
                 if message.api_error_status in (401, 403):
                     category = "auth"
+                elif message.api_error_status == 429:
+                    category = "provider_quota"
+                details = {}
+                if isinstance(message.api_error_status, int):
+                    details["http_status"] = message.api_error_status
                 yield event(
-                    "error", category=category, message="The model run failed", usage=message.usage
+                    "error", category=category, message="The model run failed", usage=message.usage,
+                    **details,
                 )
             else:
                 diagnostics = {}

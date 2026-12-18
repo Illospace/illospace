@@ -24,14 +24,22 @@ def identifier(value) -> str:
 def provider_error(error, status: int | None = None, *, category: ErrorCategory | None = None) -> RunError:
     error = error if isinstance(error, dict) else {}
     code, kind = identifier(error.get("code")), identifier(error.get("type"))
+    provider_status = identifier(error.get("status"))
+    if code == "unknown" and provider_status != "unknown":
+        # Gemini sends an integer code (429) and a string status (RESOURCE_EXHAUSTED).
+        code = provider_status
     if category is None:
-        category = {401: "auth", 403: "auth", 500: "transient", 503: "transient"}.get(
-            status, "runtime")
-        if code in ("rate_limit_exceeded", "insufficient_quota"):
-            category = "limit"
-        elif status is None and code in ("server_error", "service_unavailable"):
+        category = {401: "auth", 403: "auth", 429: "provider_quota", 500: "transient",
+                    503: "transient"}.get(status, "runtime")
+        if provider_status == "RESOURCE_EXHAUSTED" or code in (
+                "rate_limit_exceeded", "insufficient_quota"):
+            category = "provider_quota"
+        elif status is None and (code in ("server_error", "service_unavailable")
+                                 or provider_status in ("INTERNAL", "UNAVAILABLE")):
             category = "transient"
     details = {"code": code, "provider_type": kind}
+    if provider_status != "unknown":
+        details["provider_status"] = provider_status
     if status is not None:
         details["http_status"] = status
     return RunError(category, f"Provider error: HTTP {status or 'stream'} {code} {kind}", **details)
@@ -54,7 +62,7 @@ def error_category(error: BaseException) -> str:
         return error.category
     if isinstance(error, BaseExceptionGroup):
         categories = [error_category(child) for child in error.exceptions]
-        return next((c for c in ("auth", "timeout", "limit", "config", "transient", "runtime")
+        return next((c for c in ("auth", "timeout", "provider_quota", "limit", "config", "transient", "runtime")
                      if c in categories), "internal")
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
         return "auth"

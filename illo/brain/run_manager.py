@@ -184,7 +184,9 @@ class RunManager:
                                         retry = True
                                         break
                                 if item.type == "error":
-                                    usage = {**usage, **item.usage}
+                                    usage = {**usage, **item.usage, **item.failure_details()}
+                                    usage["failure_category"] = (
+                                        item.category if item.category in FAILURE_TEXTS else "provider")
                                     status = "timeout" if item.category == "timeout" else "failed"
                                     error = item.failure_reason()
                                     return ReviewResult(False, reason="Auto-review failed; approval needed")
@@ -375,7 +377,7 @@ class RunManager:
                                 failure = item.category if item.category in FAILURE_TEXTS else "provider"
                                 error = "The board model run failed." if event.channel == "board" else item.failure_reason()
                                 # Keep the token counts of a failed run.
-                                usage = {**usage, **item.usage}
+                                usage = {**usage, **item.usage, **item.failure_details()}
                                 if auth.kind == "chatgpt" and item.code == "usage_limit_reached":
                                     from datetime import UTC, datetime
 

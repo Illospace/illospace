@@ -31,7 +31,7 @@ def subscription_limit(error, status=None) -> RunError | None:
     if type(reset) is int and 0 < reset < 253402300800:
         details["resets_at"] = reset
         message += f" It resets {datetime.fromtimestamp(reset, UTC):%Y-%m-%d %H:%M UTC}."
-    return RunError("limit", message, **details)
+    return RunError("provider_quota", message, **details)
 
 
 def function_tools(tools: list[Tool]) -> list[dict]:

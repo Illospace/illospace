@@ -213,7 +213,7 @@ async def conversation(
                 break
             except Exception as error:
                 if subscription_limit is not None:
-                    raise RunError("limit", str(subscription_limit) + " The API fallback failed.",
+                    raise RunError("provider_quota", str(subscription_limit) + " The API fallback failed.",
                                    **subscription_limit.details, fallback_failed=True) from None
                 if isinstance(error, RunError) and error.category == "transient":
                     raise

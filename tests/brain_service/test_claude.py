@@ -49,6 +49,7 @@ async def test_auth_error_does_not_echo_provider_text():
     [
         ("error_max_turns", None, "limit"),
         ("success", 401, "auth"),
+        ("success", 429, "provider_quota"),
         ("error_during_execution", None, "runtime"),
     ],
 )
@@ -65,7 +66,19 @@ async def test_sdk_result_error_categories(subtype, status, category):
     )
     events = [item async for item in translate(ScriptedClient([message]))]
     assert events[-1]["category"] == category
+    assert events[-1].get("http_status") == status
     assert "private provider detail" not in events[-1]["message"]
+
+
+@pytest.mark.parametrize("error", ["rate_limit", "billing_error"])
+async def test_sdk_quota_error_is_provider_quota(error):
+    client = ScriptedClient(
+        [AssistantMessage(content=[TextBlock(text="private provider detail")], model="fake", error=error)]
+    )
+    with pytest.raises(RunError) as failure:
+        _ = [item async for item in translate(client)]
+    assert failure.value.category == "provider_quota"
+    assert "private provider detail" not in str(failure.value)
 
 
 @pytest.mark.parametrize("after", [None, "text", "tool"])

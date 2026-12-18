@@ -90,6 +90,8 @@ async def execute(ctx, row):
             "timeout": "The run reached its time limit.",
             "provider": "The model service is unavailable.",
             "limit": "The model limit was reached.",
+            "provider_quota": (
+                "The model provider refused the request: its quota or spend cap is reached."),
         }.get(failure_category(exc), "The deep run failed.")
     finally:
         async with ctx.pool.connection() as conn:

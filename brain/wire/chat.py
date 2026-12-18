@@ -59,8 +59,9 @@ def chat_error(error, status: int | None = None) -> RunError:
             for detail in (details if isinstance(details, list) else [])
         )
     )
-    if status == 429 or reason == "RESOURCE_EXHAUSTED":
-        category = "limit"
+    if status == 429 or reason == "RESOURCE_EXHAUSTED" or (
+            status is None and error.get("code") in ("rate_limit_exceeded", "insufficient_quota")):
+        category = "provider_quota"
     elif status in (401, 403) or (status == 400 and key_error):
         category = "config"
     elif status in (500, 503) or (status is None and reason in ("INTERNAL", "UNAVAILABLE")):

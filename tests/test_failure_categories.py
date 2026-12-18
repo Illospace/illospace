@@ -13,6 +13,7 @@ from illo.gateway import InboundEvent
 
 TEXTS = {
     "limit": "I could not finish this: I reached my step limit. Ask again, or ask for less.",
+    "provider_quota": "The model provider refused the request: its quota or spend cap is reached.",
     "timeout": "I could not finish this in time. Ask again, or ask for less.",
     "provider": "I could not finish this: the model service failed. Ask again in a minute.",
     "transient": "The model service is temporarily unavailable. Ask again in a minute.",

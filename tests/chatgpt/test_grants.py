@@ -133,7 +133,8 @@ async def test_limit_reply_is_clear_and_run_token_revoked(chatgpt_app, replay):
     class LimitBrain:
         async def run(self, request):
             yield BrainEvent(
-                type="error", category="limit", code="usage_limit_reached", resets_at=reset
+                type="error", category="provider_quota", code="usage_limit_reached",
+                resets_at=reset,
             )
 
     ctx.brain_client = LimitBrain()
@@ -142,7 +143,9 @@ async def test_limit_reply_is_clear_and_run_token_revoked(chatgpt_app, replay):
     async with ctx.pool.connection() as conn:
         row = await one(conn, "SELECT * FROM runs")
         assert row["status"] == "failed" and row["token_hash"] is None
-        assert row["error"] == "The brain run failed: limit usage_limit_reached"
+        assert row["error"] == "The brain run failed: provider_quota usage_limit_reached"
+        assert row["usage"]["provider_status"] == "usage_limit_reached"
+        assert row["usage"]["failure_category"] == "provider_quota"
         # A failed run also shows which sign-in it used.
         assert row["usage"]["auth_kind"] == "chatgpt"
         assert row["usage"]["credential_person"] == "ada"
@@ -164,7 +167,7 @@ PAYER = BrainEvent(type="payer", provider="openai", auth_kind="api_key")
                 PAYER,
                 BrainEvent(
                     type="error",
-                    category="limit",
+                    category="provider_quota",
                     code="usage_limit_reached",
                     fallback_failed=True,
                     usage={"input_tokens": 7},
